@@ -29,6 +29,8 @@ New messages
 
 New messages are spoken through your screen reader, with a sound, even when the window is hidden. In Settings, on the Tools menu, you can turn announcements off, leave out the message text, or turn off the sound. If the conversation is open, the new message also appears in the list.
 
+To use your own sounds, open Settings and press Browse new sound or Browse sent sound, then pick a WAV file. The sound plays once you pick it. Play new sound and Play sent sound let you hear the current ones, and Use default goes back to receive.wav or send.wav in the sounds folder beside the program, or to the Windows beep if that folder has none. Only WAV files work.
+
 Closing the window hides it to the notification area so announcements keep coming. Control+Q, or Exit on the File menu, really closes it. To make it really close with Alt+F4, turn off "Keep running in the notification area" in Settings. Settings also has "Start with Windows", which starts it hidden when you log in.
 
 Pairing

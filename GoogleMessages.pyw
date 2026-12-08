@@ -51,7 +51,8 @@ HOTKEY_TEXT = "Control Alt Shift M"
 PAGE = 30          # messages fetched at a time
 MAX_MESSAGES = 200
 
-APP_SETTINGS_DEFAULTS = {"date_after": False, "keep_in_tray": True}
+# receive_sound / send_sound: a .wav chosen in Settings; empty means sounds\receive.wav or sounds\send.wav
+APP_SETTINGS_DEFAULTS = {"date_after": False, "keep_in_tray": True, "receive_sound": "", "send_sound": ""}
 
 
 def load_app_settings():
@@ -294,11 +295,18 @@ def pairing_prompt(p):
 SOUNDS_DIR = HERE / "sounds"
 
 
-def play_sound(name):
-    """Play sounds/<name>.wav, or the Windows beep if it is missing (Windows can't play .ogg itself)."""
-    path = SOUNDS_DIR / f"{name}.wav"
+def sound_path(name, chosen=None):
+    """The file for "receive" or "send": the one picked in Settings, else sounds/<name>.wav."""
+    if chosen is None:
+        chosen = app_settings.get(f"{name}_sound", "")
+    return Path(chosen) if chosen else SOUNDS_DIR / f"{name}.wav"
+
+
+def play_sound(name, chosen=None):
+    """Play the sound for name, or the Windows beep if its file is missing (Windows only plays .wav)."""
+    path = sound_path(name, chosen)
     try:
-        if path.exists():
+        if path.is_file():
             winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
             return
     except RuntimeError:
@@ -387,9 +395,56 @@ class SettingsDialog(wx.Dialog):
         self.autostart.SetValue(start_with_windows())
         for cb in (self.announce, self.speak_text, self.play_sound, self.date_after, self.keep_in_tray, self.autostart):
             s.Add(cb, 0, wx.ALL, 6)
+        self.sounds = {}  # name -> chosen path, "" for the default
+        self.add_sound_row(s, "receive", "New message sound",
+                           ("&Browse new sound", "Play &new sound", "Use defa&ult new sound"))
+        self.add_sound_row(s, "send", "Sent message sound",
+                           ("Bro&wse sent sound", "Play sen&t sound", "Use de&fault sent sound"))
         s.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.ALIGN_RIGHT | wx.ALL, 8)
         self.SetSizerAndFit(s)
         self.announce.SetFocus()
+
+    def add_sound_row(self, sizer, name, label, button_labels):
+        self.sounds[name] = app_settings.get(f"{name}_sound", "")
+        sizer.Add(wx.StaticText(self, label=label + ":"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 6)
+        field = wx.TextCtrl(self, style=wx.TE_READONLY, size=(420, -1))
+        field.SetName(label)
+        sizer.Add(field, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 6)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        for text, action in zip(button_labels, (self.browse_sound, self.test_sound, self.default_sound)):
+            btn = wx.Button(self, label=text)
+            btn.Bind(wx.EVT_BUTTON, lambda e, a=action: a(name, field))
+            row.Add(btn, 0, wx.RIGHT, 6)
+        sizer.Add(row, 0, wx.ALL, 6)
+        self.show_sound(name, field)
+
+    def show_sound(self, name, field):
+        chosen = self.sounds[name]
+        if chosen:
+            field.SetValue(chosen)
+        else:
+            default = sound_path(name, "")
+            field.SetValue(f"Default ({default.name})" if default.is_file() else "Default (Windows beep)")
+
+    def browse_sound(self, name, field):
+        start = Path(self.sounds[name]) if self.sounds[name] else SOUNDS_DIR
+        with wx.FileDialog(self, "Choose a sound", defaultDir=str(start.parent if start.suffix else start),
+                           wildcard="WAV sounds (*.wav)|*.wav",
+                           style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as d:
+            if d.ShowModal() != wx.ID_OK:
+                return
+            self.sounds[name] = d.GetPath()
+        self.show_sound(name, field)
+        play_sound(name, self.sounds[name])
+        field.SetFocus()
+
+    def test_sound(self, name, field):
+        play_sound(name, self.sounds[name])
+
+    def default_sound(self, name, field):
+        self.sounds[name] = ""
+        self.show_sound(name, field)
+        say("Default sound")
 
 
 class NewMessageDialog(wx.Dialog):
@@ -1179,6 +1234,8 @@ class MainFrame(wx.Frame):
                 redraw = app_settings["date_after"] != d.date_after.GetValue()
                 app_settings["date_after"] = d.date_after.GetValue()
                 app_settings["keep_in_tray"] = d.keep_in_tray.GetValue()
+                for name, chosen in d.sounds.items():
+                    app_settings[f"{name}_sound"] = chosen
                 autostart = d.autostart.GetValue()
             try:
                 save_app_settings(app_settings)

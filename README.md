@@ -32,7 +32,7 @@ The first time, choose Pair with your phone from the Phone menu. Signing in with
 
 ## Sounds
 
-Put your own `receive.wav` and `send.wav` in a `sounds` folder beside `GoogleMessages.exe`. Without them, the app plays the standard Windows beep for new messages.
+In Settings (Tools menu), use Browse new sound and Browse sent sound to pick any WAV files. Or put your own `receive.wav` and `send.wav` in a `sounds` folder beside `GoogleMessages.exe`; those are the defaults. Without either, the app plays the standard Windows beep.
 
 ## How it works
 
