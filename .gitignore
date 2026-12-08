@@ -1,0 +1,9 @@
+__pycache__/
+build/
+dist/
+*.spec
+gmessages-daemon.exe
+daemon/gmessages-daemon
+# the sounds are the user's own and are not published; the app beeps when they are missing
+sounds/
+Sounds/

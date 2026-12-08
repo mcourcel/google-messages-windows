@@ -1,0 +1,46 @@
+Google Messages for Windows
+
+Reads and sends the text messages on your Android phone, the same way Google Messages for Web does. The phone has to be on and have internet; messages go out through the phone.
+
+The window
+
+The window has three parts. Use Tab to move between them, or Alt with the underlined letter.
+Conversations, Alt+C: your conversations, newest first, pinned ones at the top. Press Enter to open one.
+Messages, Alt+M: the open conversation, oldest at the top and newest at the bottom. The list starts on the newest message. Press Enter on a message to read all of it in a text box, which is handy for long messages. At the top of the list, "Load older messages" fetches 30 more.
+Reply, Alt+R: type your message. Enter sends it. Shift+Enter starts a new line.
+Escape in the reply box goes back to the messages, and Escape in the messages goes back to the conversations.
+
+Keys
+Control+N: new message to a contact or phone number.
+F5: refresh.
+Control+1: inbox. Control+2: archived conversations.
+Control+I: details of the conversation (who is in it, SMS or chat).
+Control+E: archive the conversation, or move it back to the inbox when you are in the archive.
+Delete, in the conversation list: move the conversation to the trash.
+Control+O: load older messages.
+Control+H: hide the window to the notification area.
+Control+Alt+Shift+M: bring the window back from anywhere.
+Control+Q: exit completely.
+F1: this help.
+The Applications key opens a menu for the conversation or message you are on. The message menu can copy the message text.
+Reporting spam and blocking is in the Conversation menu.
+
+New messages
+
+New messages are spoken through your screen reader, with a sound, even when the window is hidden. In Settings, on the Tools menu, you can turn announcements off, leave out the message text, or turn off the sound. If the conversation is open, the new message also appears in the list.
+
+Closing the window hides it to the notification area so announcements keep coming. Control+Q, or Exit on the File menu, really closes it. To make it really close with Alt+F4, turn off "Keep running in the notification area" in Settings. Settings also has "Start with Windows", which starts it hidden when you log in.
+
+Pairing
+
+The first time, choose Pair with your phone from the Phone menu. There are two ways:
+Sign in with Google (recommended): a Chrome or Edge window opens on the Google sign-in page. Sign in with the Google account your phone's Messages app uses. When sign-in is done, the browser closes by itself and this program says which emoji, or which number, to tap on your phone. Your phone shows a Google Messages prompt for it.
+QR code: a code is shown in the pairing window for the phone's camera to scan, from Google Messages, profile picture, Device pairing, QR code scanner. This needs someone to aim the phone at the screen.
+
+This computer is paired separately from your BTSpeaks; each keeps its own pairing. Unpair phone, on the Phone menu, removes this computer's pairing.
+
+Problems
+
+Connection status, on the Phone menu, says whether the phone is reachable.
+If Google changes something and conversations stop loading, the engine (gmessages-daemon.exe) needs updating, the same as on the BTSpeak.
+The engine's log is in %LOCALAPPDATA%\GoogleMessages\daemon.log.

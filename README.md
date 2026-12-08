@@ -1,0 +1,62 @@
+# Google Messages for Windows
+
+A screen-reader-friendly Windows client for Google Messages. It reads and sends the SMS, MMS and RCS messages on your Android phone, the same way Google Messages for Web does, in a plain keyboard-driven window built for JAWS and NVDA.
+
+New messages are spoken through your screen reader (via Tolk), with an optional sound, even when the window is hidden in the notification area.
+
+## Download
+
+Get `GoogleMessages-windows.zip` from the Releases page, unzip it anywhere, and run `GoogleMessages.exe`. No installation is needed.
+
+The first time, choose Pair with your phone from the Phone menu. Signing in with Google in a Chrome or Edge window is the recommended way. The app then tells you which emoji or number to tap on your phone. Press F1 in the app for the full help, which is also in `help.txt`.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Tab, or Alt+C, Alt+M, Alt+R | Move between conversations, messages and the reply box |
+| Enter | Open a conversation, read a whole message, or send the reply |
+| Shift+Enter | New line in the reply box |
+| Escape | Step back from reply to messages to conversations |
+| Ctrl+N | New message |
+| F5 | Refresh |
+| Ctrl+1 / Ctrl+2 | Inbox / archived conversations |
+| Ctrl+I | Conversation details |
+| Ctrl+E | Archive, or move back to the inbox |
+| Delete | Move the conversation to the trash |
+| Ctrl+O | Load older messages |
+| Ctrl+H | Hide to the notification area |
+| Ctrl+Alt+Shift+M | Bring the window back from anywhere |
+| Ctrl+Q | Exit |
+| F1 | Help |
+
+## Sounds
+
+Put your own `receive.wav` and `send.wav` in a `sounds` folder beside `GoogleMessages.exe`. Without them, the app plays the standard Windows beep for new messages.
+
+## How it works
+
+- `gmessages-daemon.exe` is a small Go program, with its source in `daemon/`. It uses the libgm library from [mautrix-gmessages](https://github.com/mautrix/gmessages) to stay connected to your phone. It serves a local API on 127.0.0.1:8767, protected by a random token that it writes to `%LOCALAPPDATA%\GoogleMessages` each time it starts.
+- `GoogleMessages.pyw` is the wxPython window. It starts the engine, talks to it over that API, and waits on `GET /events` for new messages.
+- Your pairing and settings are kept in `%LOCALAPPDATA%\GoogleMessages`.
+
+This is not an official Google product. When Google changes its protocol, the engine usually needs a newer mautrix-gmessages version: update `daemon/go.mod` and rebuild.
+
+## Building
+
+Requirements: Python 3.13 with wxPython and PyInstaller, and Go 1.26 or later.
+
+```
+cd daemon
+go mod tidy
+set GOOS=windows& set GOARCH=amd64& set CGO_ENABLED=0
+go build -trimpath -ldflags="-s -w -H windowsgui" -o ..\gmessages-daemon.exe
+cd ..
+python build.py
+```
+
+`build.py` puts the program in `dist\GoogleMessages` and the zip in `dist\GoogleMessages-windows.zip`. To run from source instead, run `GoogleMessages.pyw` with the engine built beside it.
+
+## License
+
+GNU Affero General Public License v3.0, because the engine is built on mautrix-gmessages, which is AGPL-3.0. Tolk (`Tolk.dll`) is LGPL-3.0; see `Tolk-LICENSE.txt`.
