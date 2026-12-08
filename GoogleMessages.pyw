@@ -8,6 +8,7 @@ and it speaks new messages through the screen reader.
 
 import ctypes
 import datetime
+import http.client
 import io
 import json
 import os
@@ -18,9 +19,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-import urllib.error
 import urllib.parse
-import urllib.request
 import winreg
 import winsound
 from pathlib import Path
@@ -80,6 +79,28 @@ class ApiError(Exception):
     pass
 
 
+def http_request(addr, method, path, body=None, headers=None, timeout=60):
+    """One request to a local server; returns (status, body bytes).
+
+    Uses http.client rather than urllib on purpose: urllib always sends "Connection: close", and
+    some antivirus web filters (ESET was seen doing it) then reset about half of all connections
+    to 127.0.0.1 with WinError 10054.  Leaving the connection open and closing it ourselves
+    after reading the reply avoids that.  A GET that is reset anyway is tried once more.
+    """
+    host, port = addr.rsplit(":", 1)
+    for attempt in (1, 2):
+        conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        except (ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected):
+            if method != "GET" or attempt == 2:
+                raise
+        finally:
+            conn.close()
+
+
 def call(method, path, body=None, timeout=60):
     # read on every request, because the password changes whenever the daemon restarts
     try:
@@ -90,19 +111,17 @@ def call(method, path, body=None, timeout=60):
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(API + path, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read() or b"null")
-    except urllib.error.HTTPError as e:
+        status, raw = http_request(API_ADDR, method, path, data, headers, timeout)
+    except (OSError, http.client.HTTPException) as e:
+        raise ApiError("The Google Messages engine is not responding (" + str(e) + ").") from None
+    if status >= 400:
         try:
-            msg = json.loads(e.read()).get("error", str(e))
+            msg = json.loads(raw).get("error", f"HTTP error {status}")
         except Exception:
-            msg = str(e)
-        raise ApiError(msg) from None
-    except (urllib.error.URLError, OSError) as e:
-        raise ApiError("The Google Messages engine is not responding ("
-                       + str(getattr(e, "reason", e)) + ").") from None
+            msg = f"HTTP error {status}"
+        raise ApiError(msg)
+    return json.loads(raw or b"null")
 
 
 def get(path, timeout=60, **params):
@@ -492,10 +511,11 @@ class PairingDialog(wx.Dialog):
                 st = get("/status", timeout=10)
                 png = None
                 if want_qr and st["pairing"].get("qr_data") and st["pairing"]["qr_data"] != have:
-                    with urllib.request.urlopen(f"http://{QR_ADDR}/qr.png", timeout=10) as r:
-                        png = r.read()
+                    status, png = http_request(QR_ADDR, "GET", "/qr.png", timeout=10)
+                    if status != 200:
+                        png = None
                 wx.CallAfter(self.update, st, png)
-            except (ApiError, OSError):
+            except (ApiError, OSError, http.client.HTTPException):
                 wx.CallAfter(self.update, None, None)
         threading.Thread(target=work, daemon=True).start()
 
