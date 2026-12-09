@@ -1146,7 +1146,12 @@ class MainFrame(wx.Frame):
         profile = tempfile.mkdtemp(prefix="gmessages-signin-")
         proc = subprocess.Popen([
             str(browser), f"--remote-debugging-port={SIGNIN_PORT}", "--remote-debugging-address=127.0.0.1",
-            f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--new-window", SIGNIN_URL,
+            f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--new-window",
+            # Without this, Chrome ties the Google sign-in to this PC's security chip and Google
+            # hands out cookies that die within hours once they are copied out of the browser.
+            "--disable-features=EnableBoundSessionCredentials,DeviceBoundSessions,DeviceBoundSessionsForGoogle",
+            "--enable-features=BoundSessionCredentialsKillSwitch",
+            SIGNIN_URL,
         ])
         try:
             post("/pair/browser", {"port": SIGNIN_PORT})

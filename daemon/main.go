@@ -154,7 +154,10 @@ func loadAuth() *libgm.AuthData {
 }
 
 func saveAuth(ad *libgm.AuthData) {
+	// libgm replaces cookies from Google's Set-Cookie replies on its own goroutines
+	ad.CookiesLock.RLock()
 	data, err := json.Marshal(ad)
+	ad.CookiesLock.RUnlock()
 	if err == nil {
 		err = writeAtomic(authPath(), data)
 	}
@@ -236,6 +239,39 @@ func newClient(ad *libgm.AuthData) *libgm.Client {
 	return c
 }
 
+// keepCookiesSaved writes session.json again whenever Google has renewed the sign-in cookies.
+// libgm only keeps renewed cookies in memory, so without this a restart would bring back the
+// ones from pairing day, which Google may no longer accept.
+func keepCookiesSaved(c *libgm.Client) {
+	cookieText := func() string {
+		c.AuthData.CookiesLock.RLock()
+		defer c.AuthData.CookiesLock.RUnlock()
+		data, _ := json.Marshal(c.AuthData.Cookies)
+		return string(data)
+	}
+	saved := cookieText()
+	for {
+		time.Sleep(5 * time.Minute)
+		mu.Lock()
+		current := cli == c
+		mu.Unlock()
+		if !current {
+			return
+		}
+		if now := cookieText(); now != saved && c.AuthData.HasCookies() {
+			saveAuth(c.AuthData)
+			saved = now
+		}
+	}
+}
+
+// signInRejected reports whether Google turned down the saved Google sign-in cookies.  libgm
+// gives that as a bare HTTP 401 ("SESSION_COOKIE_INVALID"), not as ErrInvalidCredentials.
+func signInRejected(err error) bool {
+	var he events.HTTPError
+	return errors.As(err, &he) && he.Resp != nil && he.Resp.StatusCode == http.StatusUnauthorized
+}
+
 // connectSaved starts a client from session.json, retrying while the network is down.
 func connectSaved() {
 	ad := loadAuth()
@@ -249,6 +285,7 @@ func connectSaved() {
 	cli = c
 	listenOK = false
 	mu.Unlock()
+	go keepCookiesSaved(c)
 	go func() {
 		for attempt := 0; ; attempt++ {
 			mu.Lock()
@@ -335,6 +372,10 @@ func handleEvent(c *libgm.Client, raw any) {
 		log.Err(evt.Error).Msg("listen fatal error")
 		if errors.Is(evt.Error, events.ErrInvalidCredentials) || errors.Is(evt.Error, events.ErrRequestedEntityNotFound) {
 			go sessionGone("Google Messages session expired. Please pair again.")
+			return
+		}
+		if signInRejected(evt.Error) {
+			go sessionGone("Your Google sign-in expired. Please pair again.")
 			return
 		}
 		mu.Lock()
