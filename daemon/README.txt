@@ -25,3 +25,10 @@ settings.json. Log: ~/.gmessages-daemon.log.
 
 If Google changes something again, first check for a newer
 mautrix-gmessages release, bump the version in go.mod, and rebuild.
+
+Patched libgm (third_party/mautrix-gmessages, used through a replace line in go.mod):
+a copy of mautrix-gmessages v0.2611.0 (pkg/ plus go.mod and licences) with one change,
+Client.SkipPresenceAck, which leaves the phone's browser presence checks unanswered so
+the phone keeps its own message alerts (the "Let my phone keep alerting" setting).
+Search for SkipPresenceAck in pkg/libgm/client.go and event_handler.go. When upgrading,
+copy the new release over third_party/mautrix-gmessages and put the change back in.

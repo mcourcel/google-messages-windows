@@ -69,9 +69,11 @@ type Settings struct {
 	Announce  bool `json:"announce"`
 	SpeakText bool `json:"speak_text"`
 	PlaySound bool `json:"play_sound"`
-	// PhoneAlerts keeps the phone alerting while this app is connected.  The phone silences
-	// its own notifications while it gets "web user is active" pings (NOTIFY_DITTO_ACTIVITY),
-	// which libgm sends every minute to check the phone is reachable; this spaces them out.
+	// PhoneAlerts keeps the phone alerting while this app is connected.  When a message
+	// arrives the phone sends a browser presence check and silences its own notification if
+	// the browser answers, so this leaves those checks unanswered (third_party libgm patch).
+	// It also spaces out the "web user is active" pings (NOTIFY_DITTO_ACTIVITY), which libgm
+	// otherwise sends every minute to check the phone is reachable.
 	PhoneAlerts bool `json:"phone_alerts"`
 }
 
@@ -255,6 +257,7 @@ func newClient(ad *libgm.AuthData) *libgm.Client {
 	c := libgm.NewClient(ad, nil, log.With().Str("component", "libgm").Logger(), exhttp.SensibleClientSettings)
 	mu.Lock()
 	c.SetPingInterval(pingInterval(settings.PhoneAlerts))
+	c.SkipPresenceAck.Store(settings.PhoneAlerts)
 	mu.Unlock()
 	return c
 }
@@ -1515,6 +1518,7 @@ func apiHandler() http.Handler {
 		if s.PhoneAlerts != oldAlerts && c != nil && ready {
 			// libgm reads the ping interval when polling starts, so reconnect to apply it.
 			c.SetPingInterval(pingInterval(s.PhoneAlerts))
+			c.SkipPresenceAck.Store(s.PhoneAlerts)
 			go func() {
 				if err := c.Reconnect(context.Background()); err != nil {
 					log.Err(err).Msg("reconnect after phone alerts change")
