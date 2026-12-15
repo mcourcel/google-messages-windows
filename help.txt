@@ -33,6 +33,8 @@ To use your own sounds, open Settings and press Browse new sound or Browse sent 
 
 Closing the window hides it to the notification area so announcements keep coming. Control+Q, or Exit on the File menu, really closes it. To make it really close with Alt+F4, turn off "Keep running in the notification area" in Settings. Settings also has "Start with Windows", which starts it hidden when you log in.
 
+Your phone normally stops alerting you while this app is running, because Google Messages thinks you are reading your messages on the computer. To keep the phone alerting too, turn on "Let my phone keep alerting while this app is running" in Settings (Alt+H). The app then checks that your phone is reachable only every few hours instead of every minute, so if your phone goes offline it takes longer to tell you.
+
 Pairing
 
 The first time, choose Pair with your phone from the Phone menu. There are two ways:

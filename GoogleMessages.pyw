@@ -384,16 +384,19 @@ class SettingsDialog(wx.Dialog):
         self.announce = wx.CheckBox(self, label="&Announce new messages")
         self.speak_text = wx.CheckBox(self, label="&Read the message text in announcements")
         self.play_sound = wx.CheckBox(self, label="&Play a sound for new messages")
+        self.phone_alerts = wx.CheckBox(self, label="Let my p&hone keep alerting while this app is running")
         self.date_after = wx.CheckBox(self, label="Put the &date and time after the message")
         self.keep_in_tray = wx.CheckBox(self, label="&Keep running in the notification area when the window is closed")
         self.autostart = wx.CheckBox(self, label="&Start with Windows")
         self.announce.SetValue(daemon_settings.get("announce", True))
         self.speak_text.SetValue(daemon_settings.get("speak_text", True))
         self.play_sound.SetValue(daemon_settings.get("play_sound", True))
+        self.phone_alerts.SetValue(daemon_settings.get("phone_alerts", False))
         self.date_after.SetValue(app_settings["date_after"])
         self.keep_in_tray.SetValue(app_settings["keep_in_tray"])
         self.autostart.SetValue(start_with_windows())
-        for cb in (self.announce, self.speak_text, self.play_sound, self.date_after, self.keep_in_tray, self.autostart):
+        for cb in (self.announce, self.speak_text, self.play_sound, self.phone_alerts, self.date_after,
+                   self.keep_in_tray, self.autostart):
             s.Add(cb, 0, wx.ALL, 6)
         self.sounds = {}  # name -> chosen path, "" for the default
         self.add_sound_row(s, "receive", "New message sound",
@@ -1235,7 +1238,7 @@ class MainFrame(wx.Frame):
                 if d.ShowModal() != wx.ID_OK:
                     return
                 new = {"announce": d.announce.GetValue(), "speak_text": d.speak_text.GetValue(),
-                       "play_sound": d.play_sound.GetValue()}
+                       "play_sound": d.play_sound.GetValue(), "phone_alerts": d.phone_alerts.GetValue()}
                 redraw = app_settings["date_after"] != d.date_after.GetValue()
                 app_settings["date_after"] = d.date_after.GetValue()
                 app_settings["keep_in_tray"] = d.keep_in_tray.GetValue()

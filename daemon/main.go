@@ -69,6 +69,23 @@ type Settings struct {
 	Announce  bool `json:"announce"`
 	SpeakText bool `json:"speak_text"`
 	PlaySound bool `json:"play_sound"`
+	// PhoneAlerts keeps the phone alerting while this app is connected.  The phone silences
+	// its own notifications while it gets "web user is active" pings (NOTIFY_DITTO_ACTIVITY),
+	// which libgm sends every minute to check the phone is reachable; this spaces them out.
+	PhoneAlerts bool `json:"phone_alerts"`
+}
+
+// Ping spacing: libgm's default, and the longest it accepts (it refuses 4 hours or more).
+const (
+	normalPingInterval = 1 * time.Minute
+	quietPingInterval  = 3 * time.Hour
+)
+
+func pingInterval(phoneAlerts bool) time.Duration {
+	if phoneAlerts {
+		return quietPingInterval
+	}
+	return normalPingInterval
 }
 
 type PairingState struct {
@@ -236,6 +253,9 @@ func notify(text string, sound bool) {
 
 func newClient(ad *libgm.AuthData) *libgm.Client {
 	c := libgm.NewClient(ad, nil, log.With().Str("component", "libgm").Logger(), exhttp.SensibleClientSettings)
+	mu.Lock()
+	c.SetPingInterval(pingInterval(settings.PhoneAlerts))
+	mu.Unlock()
 	return c
 }
 
@@ -1475,6 +1495,7 @@ func apiHandler() http.Handler {
 			return
 		}
 		mu.Lock()
+		oldAlerts := settings.PhoneAlerts
 		for k, v := range body {
 			switch k {
 			case "announce":
@@ -1483,11 +1504,23 @@ func apiHandler() http.Handler {
 				settings.SpeakText = v
 			case "play_sound":
 				settings.PlaySound = v
+			case "phone_alerts":
+				settings.PhoneAlerts = v
 			}
 		}
 		s := settings
+		c, ready := cli, listenOK
 		mu.Unlock()
 		saveSettings()
+		if s.PhoneAlerts != oldAlerts && c != nil && ready {
+			// libgm reads the ping interval when polling starts, so reconnect to apply it.
+			c.SetPingInterval(pingInterval(s.PhoneAlerts))
+			go func() {
+				if err := c.Reconnect(context.Background()); err != nil {
+					log.Err(err).Msg("reconnect after phone alerts change")
+				}
+			}()
+		}
 		writeJSON(w, 200, s)
 	})
 
