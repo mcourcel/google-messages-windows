@@ -1,12 +1,18 @@
 # Google Messages for Windows
 
+**[Download Google Messages for Windows (zip)](https://github.com/mcourcel/google-messages-windows/releases/latest/download/GoogleMessages-windows.zip)**. Unzip the whole folder and run `GoogleMessages.exe`. You don't need Python.
+
 A screen-reader-friendly Windows client for Google Messages. It reads and sends the SMS, MMS and RCS messages on your Android phone, the same way Google Messages for Web does, in a plain keyboard-driven window built for JAWS and NVDA.
 
 New messages are spoken through your screen reader (via Tolk), with an optional sound, even when the window is hidden in the notification area.
 
 ## Download
 
-Get `GoogleMessages-windows.zip` from the Releases page, unzip it anywhere, and run `GoogleMessages.exe`. No installation is needed.
+Get [GoogleMessages-windows.zip](https://github.com/mcourcel/google-messages-windows/releases/latest/download/GoogleMessages-windows.zip), unzip the whole folder anywhere, and run `GoogleMessages.exe` inside it. No installation is needed, but keep the files together: the program needs the ones beside it.
+
+GitHub's own "Download ZIP" and "Source code" downloads hold only the source code, not the program.
+
+The program is not code-signed, so Windows may warn that it doesn't recognize it. If so, choose More info, then Run anyway.
 
 The first time, choose Pair with your phone from the Phone menu. Signing in with Google in a Chrome or Edge window is the recommended way. The app then tells you which emoji or number to tap on your phone. Press F1 in the app for the full help, which is also in `help.txt`.
 
