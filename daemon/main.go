@@ -449,6 +449,7 @@ func handleEvent(c *libgm.Client, raw any) {
 }
 
 func handleIncoming(c *libgm.Client, msg *libgm.WrappedMessage) {
+	rememberMedia(msg.Message) // also when old: a full size picture we asked for comes this way
 	if msg.IsOld || msg.GetMessageID() == "" {
 		return
 	}
@@ -489,6 +490,9 @@ func handleIncoming(c *libgm.Client, msg *libgm.WrappedMessage) {
 		if s.SpeakText {
 			if body, media := messageText(msg.Message); body != "" {
 				text += ": " + body
+				if len(media) > 0 {
+					text += ", with " + strings.Join(media, ", ")
+				}
 			} else if len(media) > 0 {
 				text += ": " + strings.Join(media, ", ")
 			}
@@ -565,7 +569,7 @@ func participantName(conv *gmproto.Conversation, msg *gmproto.Message) string {
 }
 
 func mediaKind(mc *gmproto.MediaContent) string {
-	mime := mc.GetMimeType()
+	mime := mediaMime(mc)
 	switch {
 	case strings.HasPrefix(mime, "image/"):
 		return "picture"
@@ -666,12 +670,15 @@ type apiMessage struct {
 	FromMe    bool     `json:"from_me"`
 	Status    string   `json:"status"`
 	Media     []string `json:"media"`
+
+	Attachments []apiAttachment `json:"attachments"`
 }
 
 func toAPIMessage(conv *gmproto.Conversation, m *gmproto.Message) apiMessage {
 	text, media := messageText(m)
 	if text == "" && len(media) > 0 {
-		text = strings.ToUpper(media[0][:1]) + media[0][1:]
+		text = strings.Join(media, ", ")
+		text = strings.ToUpper(text[:1]) + text[1:]
 	}
 	fromMe := isFromMe(conv, m)
 	sender := "You"
@@ -689,6 +696,8 @@ func toAPIMessage(conv *gmproto.Conversation, m *gmproto.Message) apiMessage {
 		FromMe:    fromMe,
 		Status:    m.GetMessageStatus().GetStatus().String(),
 		Media:     media,
+
+		Attachments: toAPIAttachments(m),
 	}
 }
 
@@ -707,7 +716,13 @@ func pickSIM(conv *gmproto.Conversation) *gmproto.SIMPayload {
 	return nil
 }
 
-func sendText(ctx context.Context, c *libgm.Client, conv *gmproto.Conversation, text string) error {
+func messagePart(text string) *gmproto.MessageInfo {
+	return &gmproto.MessageInfo{
+		Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: text}},
+	}
+}
+
+func sendParts(ctx context.Context, c *libgm.Client, conv *gmproto.Conversation, parts ...*gmproto.MessageInfo) error {
 	tmpID := util.GenerateTmpID()
 	req := &gmproto.SendMessageRequest{
 		ConversationID: conv.GetConversationID(),
@@ -716,9 +731,7 @@ func sendText(ctx context.Context, c *libgm.Client, conv *gmproto.Conversation, 
 			ConversationID: conv.GetConversationID(),
 			ParticipantID:  conv.GetDefaultOutgoingID(),
 			TmpID2:         tmpID,
-			MessageInfo: []*gmproto.MessageInfo{{
-				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: text}},
-			}},
+			MessageInfo:    parts,
 		},
 		SIMPayload: pickSIM(conv),
 		TmpID:      tmpID,
@@ -1346,6 +1359,8 @@ func apiHandler() http.Handler {
 		writeJSON(w, 200, map[string]any{"conversation": toAPIConversation(conv), "messages": out})
 	})
 
+	mux.HandleFunc("GET /attachment", handleGetAttachment)
+
 	mux.HandleFunc("POST /markread", func(w http.ResponseWriter, r *http.Request) {
 		c, err := readyClient()
 		if err != nil {
@@ -1377,8 +1392,10 @@ func apiHandler() http.Handler {
 			fail(w, 409, err)
 			return
 		}
-		var body struct{ Conversation, Text string }
-		if err := decode(r, &body); err != nil || strings.TrimSpace(body.Text) == "" {
+		// File is the path of a file on this computer. Text and File may go together, except that
+		// chat (RCS) messages can't hold both, so the app sends them one after the other there.
+		var body struct{ Conversation, Text, File string }
+		if err := decode(r, &body); err != nil || (strings.TrimSpace(body.Text) == "" && body.File == "") {
 			fail(w, 400, errors.New("nothing to send"))
 			return
 		}
@@ -1387,9 +1404,23 @@ func apiHandler() http.Handler {
 			fail(w, 404, errors.New("conversation not found"))
 			return
 		}
+		var parts []*gmproto.MessageInfo
+		if body.File != "" {
+			upCtx, upCancel := context.WithTimeout(r.Context(), transferTimeout)
+			defer upCancel()
+			mc, err := uploadFile(upCtx, c, body.File)
+			if err != nil {
+				fail(w, 502, err)
+				return
+			}
+			parts = append(parts, &gmproto.MessageInfo{Data: &gmproto.MessageInfo_MediaContent{MediaContent: mc}})
+		}
+		if strings.TrimSpace(body.Text) != "" {
+			parts = append(parts, messagePart(body.Text))
+		}
 		ctx, cancel := ctxFor(r)
 		defer cancel()
-		if err := sendText(ctx, c, conv, body.Text); err != nil {
+		if err := sendParts(ctx, c, conv, parts...); err != nil {
 			fail(w, 502, err)
 			return
 		}

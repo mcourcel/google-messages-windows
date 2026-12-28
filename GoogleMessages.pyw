@@ -27,6 +27,7 @@ from pathlib import Path
 import wx
 import wx.adv
 
+import attachments
 import tolk
 
 APP_NAME = "Google Messages"
@@ -50,9 +51,11 @@ RUN_VALUE = "GoogleMessagesForWindows"
 HOTKEY_TEXT = "Control Alt Shift M"
 PAGE = 30          # messages fetched at a time
 MAX_MESSAGES = 200
+TRANSFER_TIMEOUT = 660   # seconds, for sending and fetching files; the engine gives up a little sooner
 
 # receive_sound / send_sound: a .wav chosen in Settings; empty means sounds\receive.wav or sounds\send.wav
-APP_SETTINGS_DEFAULTS = {"date_after": False, "keep_in_tray": True, "receive_sound": "", "send_sound": ""}
+APP_SETTINGS_DEFAULTS = {"date_after": False, "keep_in_tray": True, "receive_sound": "", "send_sound": "",
+                         "save_folder": ""}
 
 
 def load_app_settings():
@@ -81,7 +84,12 @@ class ApiError(Exception):
 
 
 def http_request(addr, method, path, body=None, headers=None, timeout=60):
-    """One request to a local server; returns (status, body bytes).
+    """One request to a local server; returns (status, body bytes)."""
+    return http_response(addr, method, path, body, headers, timeout)[:2]
+
+
+def http_response(addr, method, path, body=None, headers=None, timeout=60):
+    """One request to a local server; returns (status, body bytes, reply headers).
 
     Uses http.client rather than urllib on purpose: urllib always sends "Connection: close", and
     some antivirus web filters (ESET was seen doing it) then reset about half of all connections
@@ -94,7 +102,7 @@ def http_request(addr, method, path, body=None, headers=None, timeout=60):
         try:
             conn.request(method, path, body=body, headers=headers or {})
             resp = conn.getresponse()
-            return resp.status, resp.read()
+            return resp.status, resp.read(), resp.headers
         except (ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected):
             if method != "GET" or attempt == 2:
                 raise
@@ -103,6 +111,11 @@ def http_request(addr, method, path, body=None, headers=None, timeout=60):
 
 
 def call(method, path, body=None, timeout=60):
+    return json.loads(call_raw(method, path, body, timeout)[0] or b"null")
+
+
+def call_raw(method, path, body=None, timeout=60):
+    """The reply's bytes and headers; raises ApiError when the engine reports a problem."""
     # read on every request, because the password changes whenever the daemon restarts
     try:
         headers = {"X-Api-Token": TOKEN_PATH.read_text().strip()}
@@ -113,7 +126,7 @@ def call(method, path, body=None, timeout=60):
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     try:
-        status, raw = http_request(API_ADDR, method, path, data, headers, timeout)
+        status, raw, reply_headers = http_response(API_ADDR, method, path, data, headers, timeout)
     except (OSError, http.client.HTTPException) as e:
         raise ApiError("The Google Messages engine is not responding (" + str(e) + ").") from None
     if status >= 400:
@@ -122,7 +135,7 @@ def call(method, path, body=None, timeout=60):
         except Exception:
             msg = f"HTTP error {status}"
         raise ApiError(msg)
-    return json.loads(raw or b"null")
+    return raw, reply_headers
 
 
 def get(path, timeout=60, **params):
@@ -131,8 +144,43 @@ def get(path, timeout=60, **params):
     return call("GET", path, timeout=timeout)
 
 
-def post(path, body=None):
-    return call("POST", path, body or {})
+def post(path, body=None, timeout=60):
+    return call("POST", path, body or {}, timeout)
+
+
+def download_attachment(message_id, part):
+    """(bytes, preview); preview is True when the phone only had a small version to give."""
+    query = urllib.parse.urlencode({"message": message_id, "part": part})
+    raw, headers = call_raw("GET", "/attachment?" + query, timeout=TRANSFER_TIMEOUT)
+    return raw, headers.get("X-Attachment-Preview") == "1"
+
+
+def send_message(conv, text, files, progress=lambda text: None, sent=lambda path: None):
+    """Send text and files. Each file is a message of its own. In a text (SMS or MMS) conversation the
+    text goes along with the first file; chat (RCS) messages can't hold both, so there it follows."""
+    text = text if text.strip() else ""
+    together = conv.get("type") != "RCS"
+    done = 0
+    try:
+        for i, path in enumerate(files):
+            progress("Sending file" if len(files) == 1 else f"Sending file {i + 1} of {len(files)}")
+            body = {"conversation": conv["id"], "file": path}
+            if together and text:
+                body["text"] = text
+            post("/send", body, timeout=TRANSFER_TIMEOUT)
+            if together:
+                text = ""
+            done += 1
+            sent(path)
+        if text:
+            post("/send", {"conversation": conv["id"], "text": text})
+    except ApiError as e:
+        if done:
+            what = "The file did go, but not the text." if len(files) == 1 else f"Only {done} of {len(files)} files went."
+            if done == len(files) > 1:
+                what = "The files did go, but not the text."
+            raise ApiError(f"{what} {e}") from None
+        raise
 
 
 class Daemon:
@@ -232,6 +280,9 @@ def conversation_label(c):
 
 def message_label(m):
     text = one_line(m.get("text")) or "(no text)"
+    media = ", ".join(m.get("media") or [])
+    if media and text.lower() != media.lower():  # a file with no text already has its kind as the text
+        text += f" (with {media})"
     stamp = when(m.get("timestamp"))
     if m.get("from_me") and m.get("status", "").startswith("OUTGOING_FAILED"):
         text += " (not sent)"
@@ -372,6 +423,21 @@ class TextDialog(wx.Dialog):
         self.text.SetInsertionPoint(0)
 
 
+class MessageDialog(TextDialog):
+    """A whole message, with buttons for its attachments."""
+
+    def __init__(self, parent, title, text, open_it, save_it):
+        super().__init__(parent, title, text)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        for label, func in (("&Open attachment", open_it), ("&Save attachment...", save_it)):
+            button = wx.Button(self, label=label)
+            button.Bind(wx.EVT_BUTTON, lambda e, f=func: f())
+            button.MoveBeforeInTabOrder(self.FindWindowById(wx.ID_CANCEL))
+            row.Add(button, 0, wx.RIGHT, 8)
+        self.GetSizer().Insert(1, row, 0, wx.LEFT, 8)
+        self.Fit()
+
+
 def show_text(parent, title, text):
     with TextDialog(parent, title, text) as d:
         d.ShowModal()
@@ -468,6 +534,11 @@ class NewMessageDialog(wx.Dialog):
         s.Add(wx.StaticText(self, label="&Message:"), 0, wx.LEFT, 8)
         self.message = wx.TextCtrl(self, style=wx.TE_MULTILINE, size=(460, 90))
         s.Add(self.message, 0, wx.EXPAND | wx.ALL, 8)
+        self.attach = attachments.AttachmentBox(self, say)
+        self.attach.add_to(s, 8)
+        self.attach.list.Bind(wx.EVT_KEY_DOWN, self.on_attach_key)
+        s.Add(self.attach.button, 0, wx.LEFT, 8)
+        self.message.Bind(wx.EVT_TEXT_PASTE, self.on_paste)
         buttons = wx.StdDialogButtonSizer()
         self.send = wx.Button(self, wx.ID_OK, "&Send")
         buttons.AddButton(self.send)
@@ -510,13 +581,28 @@ class NewMessageDialog(wx.Dialog):
             self.list.SetSelection(0)
         self.list_label.SetLabel(f"&Contacts, {len(self.shown)} shown")
 
+    def on_attach_key(self, e):
+        if e.GetKeyCode() in (wx.WXK_DELETE, wx.WXK_NUMPAD_DELETE):
+            self.attach.remove_selected()
+            if not self.attach.paths:
+                self.message.SetFocus()
+        else:
+            e.Skip()
+
+    def on_paste(self, e):
+        files = attachments.clipboard_files()
+        if files:
+            self.attach.add(files)
+        else:
+            e.Skip()
+
     def on_send(self, event):
         text = self.message.GetValue()
         typed = self.to.GetValue().strip()
         digits = "".join(ch for ch in typed if ch.isdigit() or ch == "+")
         sel = self.list.GetSelection()
-        if not text.strip():
-            wx.MessageBox("Write a message first.", "New message", wx.OK | wx.ICON_INFORMATION, self)
+        if not text.strip() and not self.attach.paths:
+            wx.MessageBox("Write a message or attach a file first.", "New message", wx.OK | wx.ICON_INFORMATION, self)
             self.message.SetFocus()
             return
         if len(digits.lstrip("+")) >= 7 and not any(ch.isalpha() for ch in typed):
@@ -529,6 +615,7 @@ class NewMessageDialog(wx.Dialog):
             self.to.SetFocus()
             return
         self.text = text
+        self.files = list(self.attach.paths)
         self.EndModal(wx.ID_OK)
 
 
@@ -663,6 +750,7 @@ class MainFrame(wx.Frame):
         self.msg_count = PAGE
         self.marked = None
         self.changed = set()
+        self.sending = False     # one send at a time, so nothing goes out twice
         self.quiet_until = 0.0   # no list refreshes before this, so they don't cut off an announcement
         self.refresh_timer = wx.CallLater(1500, self.apply_updates)
         self.refresh_timer.Stop()
@@ -684,7 +772,14 @@ class MainFrame(wx.Frame):
         self.send_btn = wx.Button(panel, label="&Send")
         right.Add(self.reply_label, 0, wx.ALL, 4)
         right.Add(self.reply, 0, wx.EXPAND | wx.ALL, 4)
-        right.Add(self.send_btn, 0, wx.ALIGN_RIGHT | wx.ALL, 4)
+        self.attach = attachments.AttachmentBox(panel, say)
+        self.attach.add_to(right, 4)
+        self.send_btn.MoveAfterInTabOrder(self.attach.button)
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        buttons.Add(self.attach.button, 0, wx.RIGHT, 8)
+        buttons.Add(self.send_btn)
+        right.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 4)
+        self.reply.Bind(wx.EVT_TEXT_PASTE, self.on_paste)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
         row.Add(left, 2, wx.EXPAND)
@@ -753,6 +848,10 @@ class MainFrame(wx.Frame):
         self.add(m, "Report &spam and block", lambda: self.conv_action("spam"))
         m.AppendSeparator()
         self.add(m, "&Load older messages\tCtrl+O", self.load_older)
+        m.AppendSeparator()
+        self.add(m, "Attach &files...\tCtrl+Shift+A", self.attach_files)
+        self.add(m, "&Open attachment (Shift+Enter in the messages)", self.open_attachment)
+        self.add(m, "Sa&ve attachment...\tCtrl+S", self.save_attachment)
         bar.Append(m, "&Conversation")
         m = wx.Menu()
         self.add(m, "&Pair with your phone", self.pair)
@@ -786,6 +885,8 @@ class MainFrame(wx.Frame):
         elif focus is self.msg_list:
             if enter and plain:
                 return self.activate_message()
+            if enter and e.ShiftDown() and not (e.ControlDown() or e.AltDown()):
+                return self.open_attachment()
             if key == wx.WXK_ESCAPE:
                 return self.conv_list.SetFocus()
         elif focus is self.reply:
@@ -793,6 +894,14 @@ class MainFrame(wx.Frame):
                 return self.send_reply()
             if key == wx.WXK_ESCAPE:
                 return self.msg_list.SetFocus()
+        elif focus is self.attach.list:
+            if key in (wx.WXK_DELETE, wx.WXK_NUMPAD_DELETE) and plain:
+                self.attach.remove_selected()
+                if not self.attach.paths:
+                    self.reply.SetFocus()
+                return
+            if key == wx.WXK_ESCAPE:
+                return self.reply.SetFocus()
         e.Skip()
 
     # ---- conversations
@@ -876,6 +985,10 @@ class MainFrame(wx.Frame):
         self.open_conversation(c)
 
     def open_conversation(self, c, focus=True):
+        if self.attach.paths and (self.cur is None or self.cur["id"] != c["id"]):
+            # never let a file picked for one person go to another
+            self.attach.clear()
+            say("The files you had attached were taken off.", interrupt=False)
         self.cur = c
         self.msg_count = PAGE
         self.msg_keys = []
@@ -888,6 +1001,7 @@ class MainFrame(wx.Frame):
 
     def set_reply_enabled(self, on):
         self.reply.Enable(on)
+        self.attach.button.Enable(on)
         self.send_btn.Enable(on)
 
     def load_messages(self, focus=False, select_last=False, select=None, quiet=False):
@@ -941,9 +1055,18 @@ class MainFrame(wx.Frame):
             return
         m = next(x for x in self.msgs if x["id"] == self.msg_keys[i])
         text = f"From {m['sender']}, {when(m.get('timestamp'))}\n\n" + (m.get("text") or "(no text)")
-        if m.get("media"):
-            text += "\n\nAttachments: " + ", ".join(m["media"]) + ". Open them on your phone."
-        show_text(self, "Message", text)
+        files = m.get("attachments") or []
+        if not files:
+            show_text(self, "Message", text)
+            return
+        text += "\n\nAttachments:"
+        for a in files:
+            size = ", " + attachments.size_text(a["size"]) if a.get("size") else ""
+            name = f", {a['name']}" if a.get("name") and a["name"] not in a["kind"] else ""
+            text += f"\n{a['kind'][:1].upper() + a['kind'][1:]}{name}{size}"
+        with MessageDialog(self, "Message", text, lambda: self.open_attachment(m),
+                           lambda: self.save_attachment(m)) as d:
+            d.ShowModal()
 
     def selected_message(self):
         i = self.msg_list.GetSelection()
@@ -951,18 +1074,161 @@ class MainFrame(wx.Frame):
             return next((x for x in self.msgs if x["id"] == self.msg_keys[i]), None)
         return None
 
+    # ---- attachments
+
+    def attach_files(self):
+        if self.cur is None or not self.attach.button.IsEnabled():
+            say("Open a conversation first." if self.cur is None else "You cannot reply here.")
+            return
+        if self.attach.browse():
+            self.reply.SetFocus()
+
+    def on_paste(self, e):
+        files = attachments.clipboard_files() if self.attach.button.IsEnabled() else []
+        if files:
+            self.attach.add(files)
+        else:
+            e.Skip()
+
+    def pick_attachment(self, m, verb, offer_all=False):
+        """The numbers of the attachments to act on: the only one, or chosen from a list."""
+        files = (m or {}).get("attachments") or []
+        if not files:
+            say("No attachment in this message.")
+            return []
+        if len(files) == 1:
+            return [0]
+        labels = [f"{i + 1}, {a['kind']}" + (f", {a['name']}" if a.get("name") and a["name"] not in a["kind"] else "")
+                  for i, a in enumerate(files)]
+        if offer_all:
+            labels.append(f"All {len(files)}")
+        with wx.SingleChoiceDialog(wx.GetActiveWindow() or self, f"{verb} which attachment?", APP_NAME, labels) as d:
+            if d.ShowModal() != wx.ID_OK:
+                return []
+            i = d.GetSelection()
+        return list(range(len(files))) if i == len(files) else [i]
+
+    def attachment_name(self, m, part):
+        return attachments.file_name(m["attachments"][part], "" if m.get("from_me") else m["sender"], m.get("timestamp"))
+
+    def fetch_attachments(self, m, targets, done):
+        """Download [(part, path)] in the background, then done(paths, how many were only previews)."""
+        say("Downloading")
+        self.status("Downloading")
+
+        def work():
+            previews = 0
+            for part, path in targets:
+                data, preview = download_attachment(m["id"], part)
+                previews += preview
+                try:
+                    attachments.write_file(path, data)
+                except OSError as e:
+                    raise ApiError(f"Could not save {path.name}. {e.strerror or e}") from None
+            return previews
+
+        def finished(previews):
+            self.status("Ready")
+            done([path for _, path in targets], previews)
+
+        def failed(err):
+            self.status("Not downloaded")
+            wx.MessageBox("Could not get the attachment. " + err, APP_NAME, wx.OK | wx.ICON_ERROR,
+                          wx.GetActiveWindow() or self)
+        self.bg(work, finished, failed)
+
+    def open_attachment(self, m=None):
+        m = m or self.selected_message()
+        for part in self.pick_attachment(m, "Open"):
+            name = self.attachment_name(m, part)
+            if not attachments.safe_to_open(name):
+                say(f"{name} is not a kind of file that is safe to open from a message. You can save it instead.")
+                return
+
+            def done(paths, previews):
+                if previews:
+                    say("The phone only had a small version.")
+                try:
+                    os.startfile(paths[0])
+                except OSError:
+                    wx.MessageBox(f"Windows has no program to open {name}. Save it instead.", APP_NAME,
+                                  wx.OK | wx.ICON_INFORMATION, wx.GetActiveWindow() or self)
+            self.fetch_attachments(m, [(part, attachments.temp_path(name))], done)
+
+    def save_attachment(self, m=None):
+        m = m or self.selected_message()
+        parts = self.pick_attachment(m, "Save", offer_all=True)
+        if not parts:
+            return
+        folder = app_settings["save_folder"]
+        if not os.path.isdir(folder):
+            folder = str(Path.home() / "Downloads")
+        parent = wx.GetActiveWindow() or self
+        if len(parts) == 1:
+            name = attachments.unused_path(Path(folder) / self.attachment_name(m, parts[0])).name
+            with wx.FileDialog(parent, "Save attachment", folder, name, "All files|*.*",
+                               wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT) as d:
+                if d.ShowModal() != wx.ID_OK:
+                    return
+                targets = [(parts[0], Path(d.GetPath()))]
+        else:
+            with wx.DirDialog(parent, f"Folder to save the {len(parts)} attachments in", folder) as d:
+                if d.ShowModal() != wx.ID_OK:
+                    return
+                chosen = Path(d.GetPath())
+            targets, taken = [], set()
+            for part in parts:
+                path = attachments.unused_path(chosen / self.attachment_name(m, part))
+                n = 2
+                while str(path).lower() in taken:  # two in one message can have the same name
+                    path = attachments.unused_path(path.with_name(f"{path.stem} {n}{path.suffix}"))
+                    n += 1
+                taken.add(str(path).lower())
+                targets.append((part, path))
+        app_settings["save_folder"] = str(targets[0][1].parent)
+        save_app_settings(app_settings)
+
+        def done(paths, previews):
+            text = f"Saved {paths[0].name}" if len(paths) == 1 else f"Saved {len(paths)} files in {paths[0].parent.name}"
+            if previews:
+                text += ". The phone only had a small version" + ("" if len(paths) == 1 else f" of {previews}")
+            self.status(text)
+            say(text)
+        self.fetch_attachments(m, targets, done)
+
+    def send_progress(self, text):
+        """Callable from the sending thread."""
+        def show():
+            if not self.closing:
+                self.status(text)
+                say(text)
+        wx.CallAfter(show)
+
     def send_reply(self):
         c = self.cur
         text = self.reply.GetValue()
-        if c is None or not text.strip():
+        files = list(self.attach.paths)
+        if c is None or not (text.strip() or files):
             wx.Bell()
             return
+        if self.sending:
+            say("Still sending")
+            return
+        self.sending = True
         self.status("Sending")
-        self.send_btn.Disable()
+
+        def file_sent(path):
+            def update():
+                if not self.closing and self.cur is not None and self.cur["id"] == c["id"]:
+                    self.attach.remove(path)
+                    if c.get("type") != "RCS" and self.reply.GetValue() == text:
+                        self.reply.Clear()  # it went along with the first file
+            wx.CallAfter(update)
 
         def done(r):
-            self.reply.Clear()
-            self.send_btn.Enable()
+            if self.reply.GetValue() == text:
+                self.reply.Clear()
+            self.sending = False
             self.status("Sent")
             play_sound("send")
             say("Sent")
@@ -970,20 +1236,20 @@ class MainFrame(wx.Frame):
                 self.load_messages(quiet=True)
 
         def failed(err):
-            self.send_btn.Enable()
+            self.sending = False
             self.status("Not sent")
             self.error("Message not sent. " + err)
-        self.bg(lambda: post("/send", {"conversation": c["id"], "text": text}), done, failed)
+        self.bg(lambda: send_message(c, text, files, self.send_progress, file_sent), done, failed)
 
     def new_message(self):
         with NewMessageDialog(self) as d:
             if d.ShowModal() != wx.ID_OK:
                 return
-            numbers, text = d.numbers, d.text
+            numbers, text, files = d.numbers, d.text, d.files
 
         def work():
             conv = post("/start", {"numbers": numbers})
-            post("/send", {"conversation": conv["id"], "text": text})
+            send_message(conv, text, files, self.send_progress)
             return conv
 
         def done(conv):
@@ -1027,7 +1293,10 @@ class MainFrame(wx.Frame):
                 wx.TheClipboard.SetData(wx.TextDataObject(m.get("text") or ""))
                 wx.TheClipboard.Close()
                 say("Copied")
-        self.popup([("Read whole message", self.activate_message), ("Copy text", copy)])
+        items = [("Read whole message", self.activate_message), ("Copy text", copy)]
+        if m.get("attachments"):
+            items += [("Open attachment", self.open_attachment), ("Save attachment...", self.save_attachment)]
+        self.popup(items)
 
     def conv_action(self, action):
         c = self.selected_conv() if self.FindFocus() is self.conv_list or self.cur is None else self.cur
@@ -1311,6 +1580,7 @@ def main():
     if not DAEMON_EXE.exists():
         wx.MessageBox(f"{DAEMON_EXE.name} is missing from {HERE}.", APP_NAME, wx.OK | wx.ICON_ERROR)
         return
+    attachments.clear_temp()
     daemon = Daemon()
     try:
         daemon.start()

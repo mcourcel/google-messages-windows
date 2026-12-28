@@ -25,6 +25,17 @@ F1: this help.
 The Applications key opens a menu for the conversation or message you are on. The message menu can copy the message text.
 Reporting spam and blocking is in the Conversation menu.
 
+Attachments
+
+Sending: in an open conversation, press Attach files (Alt+A, or Control+Shift+A from anywhere in the window) and choose one or more pictures, videos, sounds or other files. You can also copy files in File Explorer, or copy a picture, and paste into the reply box with Control+V. The files are listed after the reply box; Delete in that list takes one off. Type a message too if you like, then press Enter in the reply box, or the Send button. The New message window works the same way.
+Each file goes as a message of its own. In a text message (SMS or MMS) conversation your words go with the first file; in a chat (RCS) conversation they follow the files. Files can be up to 100 megabytes, but phone companies allow much less for text message conversations: your phone shrinks pictures to fit, and a long video may not go. If you switch to another conversation before sending, the files are taken off, so they can't go to the wrong person.
+
+Receiving: the message list says when a message has a picture, video, audio message, contact card or other file.
+Shift+Enter on the message: open the attachment in its usual program.
+Control+S: save the attachment. If the message has more than one, choose which, or all of them.
+Both are also in the message's Applications key menu, and in the window that Enter opens.
+Only ordinary pictures, videos, sounds, contact cards and documents can be opened directly. Anything else, such as a program or a zip file, can only be saved, because it could be harmful. Be careful with files from people you don't know.
+
 New messages
 
 New messages are spoken through your screen reader, with a sound, even when the window is hidden. In Settings, on the Tools menu, you can turn announcements off, leave out the message text, or turn off the sound. If the conversation is open, the new message also appears in the list.

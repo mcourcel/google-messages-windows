@@ -25,6 +25,10 @@ The first time, choose Pair with your phone from the Phone menu. Signing in with
 | Ctrl+E | Archive, or move back to the inbox |
 | Delete | Move the conversation to the trash |
 | Ctrl+O | Load older messages |
+| Ctrl+Shift+A, or Alt+A | Attach files to your reply |
+| Ctrl+V in the reply box | Attach files or a picture copied to the clipboard |
+| Shift+Enter | Open the attachment of the message you are on |
+| Ctrl+S | Save the attachment |
 | Ctrl+H | Hide to the notification area |
 | Ctrl+Alt+Shift+M | Bring the window back from anywhere |
 | Ctrl+Q | Exit |
