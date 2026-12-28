@@ -54,6 +54,10 @@ QR code: a code is shown in the pairing window for the phone's camera to scan, f
 
 This computer is paired separately from your BTSpeaks; each keeps its own pairing. Unpair phone, on the Phone menu, removes this computer's pairing.
 
+Updates
+
+Check for updates, on the Help menu, asks GitHub whether there is a newer version. If there is, it tells you what's new, and Download gets it with your web browser. The program never checks by itself. About Google Messages, also on the Help menu, says which version you have.
+
 Problems
 
 Connection status, on the Phone menu, says whether the phone is reachable.

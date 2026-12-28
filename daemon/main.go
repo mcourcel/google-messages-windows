@@ -208,6 +208,9 @@ type apiEvent struct {
 	Text         string `json:"text,omitempty"`
 	Sound        bool   `json:"sound,omitempty"`
 	Conversation string `json:"conversation,omitempty"`
+	// Data is the conversation as it is now, when the phone sent it along. It saves the app from
+	// fetching the whole list, which takes the phone about ten seconds for a hundred conversations.
+	Data *apiConversation `json:"data,omitempty"`
 }
 
 var (
@@ -441,7 +444,8 @@ func handleEvent(c *libgm.Client, raw any) {
 		}
 		mu.Unlock()
 		if evt.ConversationID != "" {
-			pushEvent(apiEvent{Kind: "update", Conversation: evt.ConversationID})
+			data := toAPIConversation(evt)
+			pushEvent(apiEvent{Kind: "update", Conversation: evt.ConversationID, Data: &data})
 		}
 	case *libgm.WrappedMessage:
 		handleIncoming(c, evt)
@@ -615,6 +619,7 @@ type apiConversation struct {
 	Timestamp     int64            `json:"timestamp"`
 	Numbers       []string         `json:"numbers"`
 	Type          string           `json:"type"`
+	Folder        string           `json:"folder"` // inbox, archive, other, or empty when the phone didn't say
 	Participants  []apiParticipant `json:"participants"`
 }
 
@@ -622,6 +627,18 @@ type apiParticipant struct {
 	Name       string `json:"name"`
 	Number     string `json:"number"`
 	InContacts bool   `json:"in_contacts"`
+}
+
+func folderOf(c *gmproto.Conversation) string {
+	switch c.GetStatus() {
+	case gmproto.ConversationStatus_UNKNOWN_CONVERSATION_STATUS:
+		return ""
+	case gmproto.ConversationStatus_ACTIVE:
+		return "inbox"
+	case gmproto.ConversationStatus_ARCHIVED, gmproto.ConversationStatus_KEEP_ARCHIVED:
+		return "archive"
+	}
+	return "other" // trash, spam, blocked
 }
 
 func toAPIConversation(c *gmproto.Conversation) apiConversation {
@@ -658,6 +675,7 @@ func toAPIConversation(c *gmproto.Conversation) apiConversation {
 		Timestamp:     c.GetLastMessageTimestamp() / 1_000_000,
 		Numbers:       numbers,
 		Type:          typ,
+		Folder:        folderOf(c),
 		Participants:  people,
 	}
 }

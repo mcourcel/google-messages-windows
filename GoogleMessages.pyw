@@ -19,7 +19,10 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
+import urllib.request
+import webbrowser
 import winreg
 import winsound
 from pathlib import Path
@@ -31,6 +34,10 @@ import attachments
 import tolk
 
 APP_NAME = "Google Messages"
+VERSION = "1.6"          # the same as the GitHub release, whose tag is this with a v in front
+REPO = "mcourcel/google-messages-windows"
+WEB_PAGE = f"https://github.com/{REPO}"
+DOWNLOAD_URL = f"{WEB_PAGE}/releases/latest/download/GoogleMessages-windows.zip"
 FROZEN = getattr(sys, "frozen", False)
 # when built with PyInstaller, the engine, sounds and help sit beside GoogleMessages.exe
 HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
@@ -319,6 +326,31 @@ def conversation_details(c, folder):
     return "\n".join(lines)
 
 
+def version_key(text):
+    """1.10 is newer than 1.9, and 1.6.0 is the same as 1.6."""
+    parts = [int(p) if p.isdigit() else 0 for p in text.strip().lstrip("vV").split(".")]
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return parts
+
+
+def latest_release():
+    """(version, what's new) of the newest release on GitHub."""
+    request = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                     headers={"User-Agent": "GoogleMessages-windows",
+                                              "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as r:
+            release = json.load(r)
+        version = release["tag_name"].lstrip("vV")
+    except urllib.error.HTTPError as e:
+        raise ApiError("GitHub is busy. Try again in an hour." if e.code in (403, 429)
+                       else f"GitHub answered with error {e.code}.") from None
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        raise ApiError("Could not reach GitHub. Check your internet connection.") from None
+    return version, (release.get("body") or "").replace("**", "").replace("\r", "").strip()
+
+
 def emoji_name(text):
     """Name emoji, so speech says "hamburger" rather than nothing."""
     names = []
@@ -423,13 +455,13 @@ class TextDialog(wx.Dialog):
         self.text.SetInsertionPoint(0)
 
 
-class MessageDialog(TextDialog):
-    """A whole message, with buttons for its attachments."""
+class ButtonDialog(TextDialog):
+    """Text to read, with buttons for what can be done about it: (label, function) pairs."""
 
-    def __init__(self, parent, title, text, open_it, save_it):
+    def __init__(self, parent, title, text, *buttons):
         super().__init__(parent, title, text)
         row = wx.BoxSizer(wx.HORIZONTAL)
-        for label, func in (("&Open attachment", open_it), ("&Save attachment...", save_it)):
+        for label, func in buttons:
             button = wx.Button(self, label=label)
             button.Bind(wx.EVT_BUTTON, lambda e, f=func: f())
             button.MoveBeforeInTabOrder(self.FindWindowById(wx.ID_CANCEL))
@@ -750,10 +782,19 @@ class MainFrame(wx.Frame):
         self.msg_count = PAGE
         self.marked = None
         self.changed = set()
+        self.checking = False    # for updates
         self.sending = False     # one send at a time, so nothing goes out twice
         self.quiet_until = 0.0   # no list refreshes before this, so they don't cut off an announcement
-        self.refresh_timer = wx.CallLater(1500, self.apply_updates)
-        self.refresh_timer.Stop()
+        self.refresh_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda e: self.apply_updates(), self.refresh_timer)
+        self.live = {}           # conversation id -> (when it came, the conversation), as sent by the phone
+        self.unlisted = set()    # conversations with a new message but no update from the phone yet
+        self.catch_up_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda e: self.catch_up(), self.catch_up_timer)
+        self.to_say = []         # announcements about to be spoken
+        self.say_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda e: self.speak_announcements(), self.say_timer)
+        self.selected_changed = False
 
         panel = wx.Panel(self)
         left = wx.BoxSizer(wx.VERTICAL)
@@ -863,6 +904,9 @@ class MainFrame(wx.Frame):
         bar.Append(m, "&Tools")
         m = wx.Menu()
         self.add(m, "&Help\tF1", self.help)
+        self.add(m, "Check for &updates...", self.check_for_updates)
+        m.AppendSeparator()
+        self.add(m, "&About Google Messages", self.about)
         bar.Append(m, "&Help")
         self.SetMenuBar(bar)
 
@@ -930,46 +974,97 @@ class MainFrame(wx.Frame):
 
     def load_conversations(self, announce=False, select=None):
         folder = self.folder
+        started = time.monotonic()
 
         def done(convs):
             if folder != self.folder:
                 return
-            self.convs = convs
-            keys = [c["id"] for c in convs]
-            labels = [conversation_label(c) for c in convs]
-            if select is not None:
-                keep = select
-            else:
-                i = self.conv_list.GetSelection()
-                keep = self.conv_keys[i] if 0 <= i < len(self.conv_keys) else None
-            self.sync_list(self.conv_list, self.conv_keys, keys, labels, keep)
-            self.conv_keys = keys
-            if not convs:
-                self.conv_list.Set(["No archived conversations." if folder == "archive" else "No conversations."])
-            title = "Archived conversations" if folder == "archive" else "Conversations"
-            unread = sum(1 for c in convs if c.get("unread"))
-            label = f"&{title}, {unread} unread" if unread else f"&{title}"
-            self.conv_label.SetLabel(label)
-            self.archive_item.SetItemLabel("Move to &inbox\tCtrl+E" if folder == "archive" else "&Archive\tCtrl+E")
-            text = f"{len(convs)} {title.lower()}" + (f", {unread} unread" if unread else "")
-            self.status(text)
-            if announce:
-                say(text)
+            # The phone takes several seconds to list everything; what it sent meanwhile is newer.
+            self.live = {k: v for k, v in self.live.items() if v[0] > started}
+            for _, c in self.live.values():
+                convs = self.merged(convs, c)
+            self.show_conversations(convs, announce, select)
         self.bg(lambda: get("/conversations", count=100, folder=folder), done)
+
+    def merged(self, convs, c):
+        """The list with one conversation put in, updated or taken out, in the order the phone uses."""
+        old = next((x for x in convs if x["id"] == c["id"]), None)
+        rest = [x for x in convs if x["id"] != c["id"]]
+        folder = c.get("folder") or (self.folder if old else "inbox")
+        if folder != self.folder:
+            return rest
+        if old and not c.get("snippet") and c.get("timestamp") == old.get("timestamp"):
+            c = dict(c, snippet=old.get("snippet"), snippet_from_me=old.get("snippet_from_me"),
+                     snippet_from=old.get("snippet_from"))
+        return sorted(rest + [c], key=lambda x: (not x.get("pinned"), -(x.get("timestamp") or 0)))
+
+    def show_live(self):
+        """Put what the phone has sent into the list, without asking it for the list again."""
+        if not self.conv_keys:
+            if not self.convs:  # the first conversation in an empty folder
+                self.load_conversations()
+            return  # otherwise still loading, which takes these in when it finishes
+        convs = self.convs
+        for _, c in self.live.values():
+            convs = self.merged(convs, c)
+        self.show_conversations(convs)
+
+    def show_conversations(self, convs, announce=False, select=None):
+        folder = self.folder
+        self.convs = convs
+        keys = [c["id"] for c in convs]
+        labels = [conversation_label(c) for c in convs]
+        if select is not None:
+            keep = select
+        else:
+            i = self.conv_list.GetSelection()
+            keep = self.conv_keys[i] if 0 <= i < len(self.conv_keys) else None
+        before = self.conv_list.GetStringSelection()
+        self.sync_list(self.conv_list, self.conv_keys, keys, labels, keep)
+        if self.conv_list.GetStringSelection() != before:
+            self.selected_changed = True
+        self.conv_keys = keys
+        if not convs:
+            self.conv_list.Set(["No archived conversations." if folder == "archive" else "No conversations."])
+        title = "Archived conversations" if folder == "archive" else "Conversations"
+        unread = sum(1 for c in convs if c.get("unread"))
+        label = f"&{title}, {unread} unread" if unread else f"&{title}"
+        self.conv_label.SetLabel(label)
+        self.archive_item.SetItemLabel("Move to &inbox\tCtrl+E" if folder == "archive" else "&Archive\tCtrl+E")
+        text = f"{len(convs)} {title.lower()}" + (f", {unread} unread" if unread else "")
+        self.status(text)
+        if announce:
+            say(text)
 
     @staticmethod
     def sync_list(lb, old_keys, new_keys, labels, keep):
-        """Update a list box without disturbing the screen reader more than needed."""
-        if old_keys and new_keys[:len(old_keys)] == old_keys:
-            for i in range(len(old_keys)):
-                if lb.GetString(i) != labels[i]:
-                    lb.SetString(i, labels[i])
-            if len(new_keys) > len(old_keys):
-                lb.Append(labels[len(old_keys):])
+        """Update a list box row by row. Windows keeps the selection on the same row while others come
+        and go, so the screen reader only speaks when the selected row itself changes."""
+        if not old_keys or not new_keys or lb.GetCount() != len(old_keys):
+            lb.Set(labels)
+            if labels:
+                lb.SetSelection(new_keys.index(keep) if keep in new_keys else 0)
             return
-        lb.Set(labels)
-        if labels:
-            lb.SetSelection(new_keys.index(keep) if keep in new_keys else 0)
+        was = lb.GetSelection()
+        keys, wanted = list(old_keys), set(new_keys)
+        for i in range(len(keys) - 1, -1, -1):
+            if keys[i] not in wanted:
+                lb.Delete(i)
+                del keys[i]
+        for i, (key, label) in enumerate(zip(new_keys, labels)):
+            if i < len(keys) and keys[i] == key:
+                if lb.GetString(i) != label:
+                    lb.SetString(i, label)
+                continue
+            if key in keys:
+                j = keys.index(key)
+                lb.Delete(j)
+                del keys[j]
+            lb.Insert(label, i)
+            keys.insert(i, key)
+        place = new_keys.index(keep) if keep in new_keys else min(max(was, 0), len(new_keys) - 1)
+        if lb.GetSelection() != place:
+            lb.SetSelection(place)
 
     def selected_conv(self):
         i = self.conv_list.GetSelection()
@@ -1064,8 +1159,9 @@ class MainFrame(wx.Frame):
             size = ", " + attachments.size_text(a["size"]) if a.get("size") else ""
             name = f", {a['name']}" if a.get("name") and a["name"] not in a["kind"] else ""
             text += f"\n{a['kind'][:1].upper() + a['kind'][1:]}{name}{size}"
-        with MessageDialog(self, "Message", text, lambda: self.open_attachment(m),
-                           lambda: self.save_attachment(m)) as d:
+        with ButtonDialog(self, "Message", text,
+                          ("&Open attachment", lambda: self.open_attachment(m)),
+                          ("&Save attachment...", lambda: self.save_attachment(m))) as d:
             d.ShowModal()
 
     def selected_message(self):
@@ -1361,27 +1457,76 @@ class MainFrame(wx.Frame):
             text = ev.get("text", "")
             if ev.get("sound"):
                 play_sound("receive")
-            say(text, interrupt=False)
-            # JAWS reads a changed list item as soon as it changes, which would cut the announcement
-            # short, so hold the refresh back for roughly as long as the announcement takes to say
-            self.quiet_until = time.monotonic() + min(1.5 + len(text) * 0.08, 20)
+            self.to_say.append(text)
+            if self.IsActive() and self.FindFocus() in (self.conv_list, self.msg_list):
+                # JAWS reads the selected row when it changes, which would cut the announcement short,
+                # so give the lists a moment to change first
+                if not self.say_timer.IsRunning():
+                    self.selected_changed = False
+                    self.say_timer.StartOnce(700)
+            else:
+                self.selected_changed = False
+                self.speak_announcements()
             if "paired" in ev.get("text", "") or "pair again" in ev.get("text", ""):
                 self.check_paired(True)
         elif ev["kind"] == "update":
-            self.changed.add(ev.get("conversation"))
-            self.refresh_timer.Start(1500)
+            conv, data = ev.get("conversation"), ev.get("data")
+            self.changed.add(conv)
+            if data:
+                now = time.monotonic()
+                self.live = {k: v for k, v in self.live.items() if now - v[0] < 120}
+                self.live[conv] = (now, data)
+                self.unlisted.discard(conv)
+            elif time.monotonic() - self.live.get(conv, (-9999,))[0] > 2:
+                self.unlisted.add(conv)
+                self.catch_up_timer.StartOnce(4000)
+            if not self.refresh_timer.IsRunning():
+                self.refresh_timer.StartOnce(200)
+
+    def speak_announcements(self):
+        texts, self.to_say = self.to_say, []
+        if not texts:
+            return
+        # if the selected row changed, JAWS is reading it now, and the announcement says the same and more
+        say(" ".join(texts), interrupt=self.selected_changed)
+        self.selected_changed = False
+        self.quiet_until = time.monotonic() + min(1.5 + sum(map(len, texts)) * 0.08, 20)
+
+    def would_interrupt(self):
+        """Whether changing the selected conversation's row now would cut off an announcement."""
+        if self.to_say:
+            return False  # the next announcement is waiting for exactly this change
+        if time.monotonic() >= self.quiet_until or not self.IsActive() or self.FindFocus() is not self.conv_list:
+            return False
+        c = self.selected_conv()
+        live = self.live.get(c["id"]) if c else None
+        if not live:
+            return False
+        new = next((x for x in self.merged(self.convs, live[1]) if x["id"] == c["id"]), None)
+        return new is None or conversation_label(new) != self.conv_list.GetStringSelection()
 
     def apply_updates(self):
-        wait = self.quiet_until - time.monotonic()
-        if wait > 0:
-            self.refresh_timer.Start(int(wait * 1000) + 100)
+        if self.would_interrupt():
+            self.refresh_timer.StartOnce(int(max(self.quiet_until - time.monotonic(), 0) * 1000) + 100)
             return
         changed, self.changed = self.changed, set()
-        if not self.conv_keys and not self.convs:
-            return
-        self.load_conversations()
+        self.show_live()
         if self.cur is not None and self.cur["id"] in changed:
             self.load_messages(quiet=True)
+
+    def catch_up(self):
+        """A message came but the phone didn't send its conversation: fetch the newest few, which is quick."""
+        if not self.unlisted or not self.conv_keys:
+            return
+        self.unlisted.clear()
+        started, folder = time.monotonic(), self.folder
+
+        def done(convs):
+            for c in convs:
+                if self.live.get(c["id"], (0,))[0] < started:
+                    self.live[c["id"]] = (started, dict(c, folder=c.get("folder") or folder))
+            self.show_live()
+        self.bg(lambda: get("/conversations", count=10, folder=folder), done, lambda err: None)
 
     # ---- phone
 
@@ -1537,6 +1682,50 @@ class MainFrame(wx.Frame):
 
     # ---- window and tray
 
+    def about(self):
+        text = (f"Google Messages for Windows\nVersion {VERSION}\n\n"
+                "Reads and sends the text messages on your Android phone, in a plain window made for screen readers.\n\n"
+                "By Martin Courcelles.\n"
+                f"Web page: {WEB_PAGE}\n\n"
+                "Free software under the GNU Affero General Public License, version 3; see the LICENSE file beside "
+                "the program. The connection to the phone uses libgm from mautrix-gmessages, and speech uses Tolk.\n\n"
+                "This is not a Google product.")
+        with ButtonDialog(self, "About Google Messages", text,
+                          ("Check for &updates", self.check_for_updates),
+                          ("&Web page", lambda: webbrowser.open(WEB_PAGE))) as d:
+            d.ShowModal()
+
+    def check_for_updates(self):
+        if self.checking:
+            return
+        self.checking = True
+        say("Checking for updates")
+
+        def parent():
+            return wx.GetActiveWindow() or self
+
+        def done(found):
+            self.checking = False
+            version, news = found
+            if version_key(version) <= version_key(VERSION):
+                wx.MessageBox(f"You have the newest version, {VERSION}." if version_key(version) == version_key(VERSION)
+                              else f"You have version {VERSION}, which is newer than the one on GitHub, {version}.",
+                              "Check for updates", wx.OK | wx.ICON_INFORMATION, parent())
+                return
+            text = (f"Version {version} is available. You have {VERSION}.\n\n"
+                    "To update: press Download, which opens in your web browser. When it has downloaded, exit this "
+                    f"program with Control+Q, then unzip over the old version in {HERE.parent}. "
+                    "Your pairing and settings are kept.\n\n"
+                    f"What's new:\n\n{news}")
+            with ButtonDialog(parent(), "Update available", text,
+                              ("&Download", lambda: webbrowser.open(DOWNLOAD_URL))) as d:
+                d.ShowModal()
+
+        def failed(err):
+            self.checking = False
+            wx.MessageBox("Could not check for updates. " + err, "Check for updates", wx.OK | wx.ICON_ERROR, parent())
+        self.bg(latest_release, done, failed)
+
     def hide_to_tray(self):
         self.Hide()
         say(f"Google Messages is still running. Press {HOTKEY_TEXT} to bring it back.")
@@ -1561,6 +1750,8 @@ class MainFrame(wx.Frame):
         if self.closing:
             return
         self.closing = True
+        for timer in (self.refresh_timer, self.catch_up_timer, self.say_timer):
+            timer.Stop()
         self.UnregisterHotKey(self.HOTKEY_ID)
         self.tray.RemoveIcon()
         self.tray.Destroy()
