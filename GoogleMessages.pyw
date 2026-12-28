@@ -34,7 +34,7 @@ import attachments
 import tolk
 
 APP_NAME = "Google Messages"
-VERSION = "1.6"          # the same as the GitHub release, whose tag is this with a v in front
+VERSION = "1.6.1"         # the same as the GitHub release, whose tag is this with a v in front
 REPO = "mcourcel/google-messages-windows"
 WEB_PAGE = f"https://github.com/{REPO}"
 DOWNLOAD_URL = f"{WEB_PAGE}/releases/latest/download/GoogleMessages-windows.zip"
@@ -397,8 +397,39 @@ def play_sound(name, chosen=None):
     winsound.MessageBeep(winsound.MB_ICONASTERISK)
 
 
-def say(text, interrupt=True):
-    tolk.speak(text, interrupt)
+class Announcer:
+    """Speaks through the screen reader, but not while windows are changing: NVDA throws away all
+    speech when another window comes to the front, so what is said just then waits a moment."""
+
+    SETTLE = 0.5
+
+    def __init__(self):
+        self.changed_at = 0.0
+        self.waiting = []
+
+    def window_changed(self):
+        self.changed_at = time.monotonic()
+
+    def say(self, text, interrupt=True):
+        if self.waiting:
+            self.waiting.append(text)
+        elif time.monotonic() - self.changed_at < self.SETTLE:
+            self.waiting.append(text)
+            wx.CallLater(int(self.SETTLE * 1000), self.speak_waiting)
+        else:
+            tolk.speak(text, interrupt)
+
+    def speak_waiting(self):
+        left = self.changed_at + self.SETTLE - time.monotonic()
+        if left > 0.02:  # yet another window
+            wx.CallLater(int(left * 1000) + 10, self.speak_waiting)
+            return
+        texts, self.waiting = self.waiting, []
+        tolk.speak(" ".join(texts), False)  # after the name of the window you are now in
+
+
+announcer = Announcer()
+say = announcer.say
 
 
 def find_browser():
@@ -1727,6 +1758,7 @@ class MainFrame(wx.Frame):
         self.bg(latest_release, done, failed)
 
     def hide_to_tray(self):
+        announcer.window_changed()
         self.Hide()
         say(f"Google Messages is still running. Press {HOTKEY_TEXT} to bring it back.")
 
@@ -1762,6 +1794,11 @@ class MainFrame(wx.Frame):
 def main():
     start_hidden = "--tray" in sys.argv
     app = wx.App()
+
+    def on_activate(e):  # every window and dialog, coming to the front or leaving it
+        announcer.window_changed()
+        e.Skip()
+    app.Bind(wx.EVT_ACTIVATE, on_activate)
     checker = wx.SingleInstanceChecker("GoogleMessagesForWindows-" + wx.GetUserId())
     tolk.load()
     if checker.IsAnotherRunning():
