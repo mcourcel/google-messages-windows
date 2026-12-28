@@ -140,9 +140,10 @@ func fetchAttachment(ctx context.Context, c *libgm.Client, messageID string, par
 	}
 	if p.content.GetMediaID() == "" && p.actionID != "" {
 		// The phone keeps big pictures to itself until asked; the full one then arrives as an update.
-		if _, err := c.GetFullSizeImage(ctx, messageID, p.actionID); err != nil {
+		if msg, err := c.GetFullSizeImage(ctx, messageID, p.actionID); err != nil {
 			log.Warn().Err(err).Msg("asking the phone for a full size attachment")
 		} else {
+			rememberMedia(msg) // sometimes the answer already has it
 			p = waitForFullSize(ctx, messageID, part, p, fullSizeWait)
 		}
 	}

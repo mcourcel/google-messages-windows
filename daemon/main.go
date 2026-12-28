@@ -55,6 +55,7 @@ const (
 	statusSignIn      = "waiting for Google sign-in" // main.py compares against this exact text
 	statusWaitScan    = "waiting for scan"
 	statusContacting  = "contacting Google"
+	statusCheck       = "doing Google's security check in the browser"
 	statusChooseEmoji = "waiting for you to choose the emoji on your phone"
 	qrRefreshEvery    = 30 * time.Second
 	qrMaxRefreshes    = 20
@@ -404,8 +405,14 @@ func handleEvent(c *libgm.Client, raw any) {
 			go sessionGone("Your Google sign-in expired. Please pair again.")
 			return
 		}
+		reason := evt.Error.Error()
+		if errors.Is(evt.Error, libgm.ErrPairingPermissionDenied) || errors.Is(evt.Error, libgm.ErrPairingKeysRejected) {
+			// it may pass, so the pairing is kept and the user decides
+			reason = "The pairing with your phone has stopped working. If this goes on, choose Unpair phone, then pair again."
+			go notify(reason, settings.PlaySound)
+		}
 		mu.Lock()
-		listenOK, lastError = false, evt.Error.Error()
+		listenOK, lastError = false, reason
 		mu.Unlock()
 	case *events.ListenTemporaryError:
 		mu.Lock()
@@ -1029,20 +1036,67 @@ func pairingNumber(ps *libgm.PairingSession) string {
 	return string([]byte{s[2], s[1], s[0]})
 }
 
-func startGooglePairing(ctx context.Context, cookies map[string]string) {
+// withSecurityCheck starts pairing, and if Google asks for its browser security check (since
+// December 2026 it does for some accounts), has the browser do the check and tries once more.
+func withSecurityCheck(start func(*libgm.BotGuardToken) error, check func() (*libgm.BotGuardToken, error)) error {
+	err := start(nil)
+	if !errors.Is(err, events.ErrAttestationRequired) {
+		return err
+	}
+	token, checkErr := check()
+	if checkErr != nil {
+		log.Warn().Err(checkErr).Msg("Google's security check in the browser failed")
+		return err
+	}
+	if token == nil {
+		return err
+	}
+	token.Token.IsRetry = 1
+	return start(token)
+}
+
+// startGooglePairing pairs with the phone on the Google account that was signed in to in the browser,
+// which stays open until the phone has been asked, in case Google wants its security check.
+func startGooglePairing(ctx context.Context, cookies map[string]string, browser *cdpConn) {
 	setPairing(func(p *PairingState) { p.Status = statusContacting })
 	ad := libgm.NewAuthData()
 	ad.SetCookies(cookies)
-	c := newClient(ad)
-	c.SetEventHandler(func(any) {})
-	if err := c.FetchConfig(ctx); err != nil {
-		pairingFailed(ctx, "could not reach Google: "+err.Error())
+	var c *libgm.Client
+	var emoji string
+	var ps *libgm.PairingSession
+	var configErr error
+	err := withSecurityCheck(func(token *libgm.BotGuardToken) (err error) {
+		c = newClient(ad)
+		c.SetEventHandler(func(any) {})
+		if configErr = c.FetchConfig(ctx); configErr != nil {
+			return configErr
+		}
+		emoji, ps, err = c.StartGaiaPairing(ctx, ctx, token)
+		if err != nil {
+			c.Disconnect()
+		}
+		return err
+	}, func() (*libgm.BotGuardToken, error) {
+		log.Info().Msg("Google asked for its browser security check")
+		setPairing(func(p *PairingState) { p.Status = statusCheck })
+		return securityCheck(ctx, browser)
+	})
+	browser.closeBrowser()
+	if configErr != nil {
+		pairingFailed(ctx, "could not reach Google: "+configErr.Error())
 		return
 	}
-	emoji, ps, err := c.StartGaiaPairing(ctx, ctx)
 	if err != nil {
-		c.Disconnect()
 		switch {
+		case errors.Is(err, events.ErrAttestationRequired):
+			pairingFailed(ctx, "Google asked for an extra security check, and it did not go through. "+
+				"Open Google Messages on your phone, then try again in a while")
+		case errors.Is(err, events.ErrCallerNoPermission):
+			pairingFailed(ctx, "Google does not let this account pair with Google Messages for Web. "+
+				"This can happen with work, school and child accounts. Try a personal Google account")
+		case errors.Is(err, libgm.ErrPhoneInactive):
+			pairingFailed(ctx, "the phone has not used this Google account lately. Open Google Messages on it, "+
+				"check that it is signed in with the same Google account, then try again")
 		case errors.Is(err, libgm.ErrNoDevicesFound):
 			pairingFailed(ctx, "no phone with Google Messages was found on this Google account")
 		case errors.Is(err, libgm.ErrPairingInitTimeout):
@@ -1061,6 +1115,8 @@ func startGooglePairing(ctx context.Context, cookies map[string]string) {
 			pairingFailed(ctx, "the wrong emoji was tapped")
 		case errors.Is(err, libgm.ErrPairingCancelled):
 			pairingFailed(ctx, "it was cancelled on the phone")
+		case errors.Is(err, libgm.ErrPairingSuperseded):
+			pairingFailed(ctx, "a newer pairing request replaced this one")
 		case errors.Is(err, libgm.ErrPairingTimeout):
 			pairingFailed(ctx, "the phone was not confirmed in time")
 		default:
@@ -1079,9 +1135,18 @@ type cdpConn struct {
 }
 
 func (c *cdpConn) call(method string, params any, out any) error {
+	return c.callIn("", method, params, out)
+}
+
+// callIn is call for one tab, whose session comes from Target.attachToTarget.
+func (c *cdpConn) callIn(session, method string, params any, out any) error {
 	c.next++
 	id := c.next
-	if err := c.ws.WriteJSON(map[string]any{"id": id, "method": method, "params": params}); err != nil {
+	msg := map[string]any{"id": id, "method": method, "params": params}
+	if session != "" {
+		msg["sessionId"] = session
+	}
+	if err := c.ws.WriteJSON(msg); err != nil {
 		return err
 	}
 	for {
@@ -1106,6 +1171,81 @@ func (c *cdpConn) call(method string, params any, out any) error {
 		}
 		return nil
 	}
+}
+
+// closeBrowser closes the sign-in window. The browser may be gone already.
+func (c *cdpConn) closeBrowser() {
+	_ = c.ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = c.call("Browser.close", map[string]any{}, nil)
+	_ = c.ws.Close()
+}
+
+// securityCheckPage is where the check runs. A variable so that it can be tested.
+var securityCheckPage = "https://messages.google.com/web/config"
+
+// securityCheck has the browser, which is signed in to Google by now, do the check that Google
+// Messages for Web does itself. It runs Google's own script on Google's own page.
+func securityCheck(ctx context.Context, c *cdpConn) (*libgm.BotGuardToken, error) {
+	// a dead or stuck browser must not hang pairing; cancelling must not wait for it either
+	_ = c.ws.SetReadDeadline(time.Now().Add(60 * time.Second))
+	defer c.ws.SetReadDeadline(time.Time{})
+	stop := context.AfterFunc(ctx, func() { _ = c.ws.Close() })
+	defer stop()
+
+	var tab struct {
+		ID string `json:"targetId"`
+	}
+	if err := c.call("Target.createTarget", map[string]any{"url": securityCheckPage}, &tab); err != nil {
+		return nil, fmt.Errorf("opening a tab: %w", err)
+	}
+	var session struct {
+		ID string `json:"sessionId"`
+	}
+	if err := c.call("Target.attachToTarget", map[string]any{"targetId": tab.ID, "flatten": true}, &session); err != nil {
+		return nil, fmt.Errorf("attaching to the tab: %w", err)
+	}
+	evaluate := func(js string, out any) error {
+		var res struct {
+			Result struct {
+				Value json.RawMessage `json:"value"`
+			} `json:"result"`
+			Exception *struct {
+				Text string `json:"text"`
+			} `json:"exceptionDetails"`
+		}
+		err := c.callIn(session.ID, "Runtime.evaluate",
+			map[string]any{"expression": js, "awaitPromise": true, "returnByValue": true}, &res)
+		if err != nil {
+			return err
+		}
+		if res.Exception != nil {
+			return errors.New(res.Exception.Text)
+		}
+		return json.Unmarshal(res.Result.Value, out)
+	}
+	ready := false
+	for i := 0; i < 80 && !ready; i++ {
+		// errors here are the page changing under us while it loads
+		_ = evaluate("location.href.split('?')[0] === "+strconv.Quote(securityCheckPage)+
+			" && document.readyState === 'complete'", &ready)
+		if !ready {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+	}
+	if !ready {
+		return nil, errors.New("the page did not load")
+	}
+	var answer struct {
+		Token string `json:"botguard_token"`
+	}
+	if err := evaluate(libgm.BotGuardExtractJS, &answer); err != nil {
+		return nil, fmt.Errorf("running the check: %w", err)
+	}
+	return libgm.ParseBotGuardToken(answer.Token)
 }
 
 var requiredCookies = []string{"SID", "HSID", "SSID", "APISID", "SAPISID", "OSID"}
@@ -1135,7 +1275,7 @@ func googleCookies(c *cdpConn) (map[string]string, error) {
 	return cookies, nil
 }
 
-func waitForSignIn(ctx context.Context, port int) (map[string]string, error) {
+func waitForSignIn(ctx context.Context, port int) (map[string]string, *cdpConn, error) {
 	started := time.Now()
 	deadline := started.Add(signInTimeout)
 	var wsURL string
@@ -1151,25 +1291,30 @@ func waitForSignIn(ctx context.Context, port int) (map[string]string, error) {
 		}
 		if wsURL == "" {
 			if time.Since(started) > 30*time.Second {
-				return nil, errors.New("the browser did not start")
+				return nil, nil, errors.New("the browser did not start")
 			}
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, nil, ctx.Err()
 			case <-time.After(time.Second):
 			}
 		}
 	}
 	ws, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
-		return nil, errors.New("the browser did not start")
+		return nil, nil, errors.New("the browser did not start")
 	}
-	defer ws.Close()
 	conn := &cdpConn{ws: ws}
+	signedIn := false
+	defer func() {
+		if !signedIn {
+			ws.Close()
+		}
+	}()
 	for {
 		cookies, err := googleCookies(conn)
 		if err != nil {
-			return nil, errors.New("the browser was closed before sign-in finished")
+			return nil, nil, errors.New("the browser was closed before sign-in finished")
 		}
 		ok := true
 		for _, name := range requiredCookies {
@@ -1178,15 +1323,15 @@ func waitForSignIn(ctx context.Context, port int) (map[string]string, error) {
 			}
 		}
 		if ok {
-			_ = conn.call("Browser.close", map[string]any{}, nil)
-			return cookies, nil
+			signedIn = true
+			return cookies, conn, nil
 		}
 		if time.Now().After(deadline) {
-			return nil, errors.New("sign-in was not finished in time")
+			return nil, nil, errors.New("sign-in was not finished in time")
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
 	}
@@ -1199,13 +1344,13 @@ func startBrowserPairing(port int) error {
 	}
 	setPairing(func(p *PairingState) { p.Status = statusSignIn })
 	go func() {
-		cookies, err := waitForSignIn(ctx, port)
+		cookies, browser, err := waitForSignIn(ctx, port)
 		if err != nil {
 			pairingFailed(ctx, err.Error())
 			return
 		}
 		log.Info().Msg("got Google sign-in from the browser")
-		startGooglePairing(ctx, cookies)
+		startGooglePairing(ctx, cookies, browser)
 	}()
 	return nil
 }
@@ -1511,7 +1656,7 @@ func apiHandler() http.Handler {
 		}
 		ctx, cancel := ctxFor(r)
 		defer cancel()
-		resp, err := c.ListContacts(ctx)
+		resp, err := c.ListContacts(ctx, "")
 		if err != nil {
 			fail(w, 502, err)
 			return

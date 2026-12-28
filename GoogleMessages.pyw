@@ -34,7 +34,7 @@ import attachments
 import tolk
 
 APP_NAME = "Google Messages"
-VERSION = "1.7"        # the same as the GitHub release, whose tag is this with a v in front
+VERSION = "1.7.1"        # the same as the GitHub release, whose tag is this with a v in front
 REPO = "mcourcel/google-messages-windows"
 NEW_CONTACT_URL = "https://contacts.google.com/new"
 WEB_PAGE = f"https://github.com/{REPO}"

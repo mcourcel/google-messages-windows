@@ -52,6 +52,8 @@ The first time, choose Pair with your phone from the Phone menu. There are two w
 Sign in with Google (recommended): a Chrome or Edge window opens on the Google sign-in page. Sign in with the Google account your phone's Messages app uses. When sign-in is done, the browser closes by itself and this program says which emoji, or which number, to tap on your phone. Your phone shows a Google Messages prompt for it.
 QR code: a code is shown in the pairing window for the phone's camera to scan, from Google Messages, profile picture, Device pairing, QR code scanner. This needs someone to aim the phone at the screen.
 
+For some accounts Google asks for an extra security check when you sign in with Google. The app does it by itself in the browser window, so leave that window open until it closes. If the check does not go through, open Google Messages on your phone and try again later, or use the QR code. Google does not let some work, school and child accounts pair this way.
+
 This computer is paired separately from your BTSpeaks; each keeps its own pairing. Unpair phone, on the Phone menu, removes this computer's pairing.
 
 Adding someone to your contacts

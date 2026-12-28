@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -96,13 +97,15 @@ func (gc *GMClient) SyncConversations(ctx context.Context, lastDataReceived time
 }
 
 func (gc *GMClient) resyncAfterDataResume(ctx context.Context, lastDataReceived time.Time) {
-	if lastDataReceived.IsZero() || gc.syncingConversations.Load() {
+	if lastDataReceived.IsZero() {
 		return
 	}
-	zerolog.Ctx(ctx).Debug().
-		Time("last_data_received", lastDataReceived).
-		Msg("Data resumed after quiet period, checking for missed events")
-	gc.syncMissedEvents(ctx, lastDataReceived, true)
+	gc.runInMessageOrder(func() {
+		zerolog.Ctx(ctx).Debug().
+			Time("last_data_received", lastDataReceived).
+			Msg("Data resumed after quiet period, checking for missed events")
+		gc.syncMissedEvents(ctx, lastDataReceived, true)
+	})
 }
 
 func (gc *GMClient) syncMissedEvents(ctx context.Context, lastDataReceived time.Time, minimalSync bool) {
@@ -271,6 +274,13 @@ func (gc *GMClient) recoverReceiveStall(ctx context.Context) {
 	}
 }
 
+func markedUnreadTS(v *gmproto.Conversation) int64 {
+	if v.Unread && v.MarkedUnreadTimestamp != 0 && v.MarkedUnreadTimestamp >= v.LastMessageTimestamp {
+		return v.MarkedUnreadTimestamp
+	}
+	return 0
+}
+
 func (gc *GMClient) syncConversationMeta(v *gmproto.Conversation) (meta *conversationMeta, suspiciousUnmarkedSpam bool) {
 	gc.conversationMetaLock.Lock()
 	defer gc.conversationMetaLock.Unlock()
@@ -280,13 +290,15 @@ func (gc *GMClient) syncConversationMeta(v *gmproto.Conversation) (meta *convers
 		meta = &conversationMeta{}
 		gc.conversationMeta[v.ConversationID] = meta
 	}
-	meta.unread = v.Unread
-	if !v.Unread {
-		meta.readUpTo = v.LatestMessageID
-		meta.readUpToTS = time.UnixMicro(v.LastMessageTimestamp)
-	} else if meta.readUpTo == v.LatestMessageID {
-		meta.readUpTo = ""
-		meta.readUpToTS = time.Time{}
+	if v.LastMessageTimestamp != 0 {
+		meta.unread = v.Unread
+		if !v.Unread {
+			meta.readUpTo = v.LatestMessageID
+			meta.readUpToTS = time.UnixMicro(v.LastMessageTimestamp)
+		} else if meta.readUpTo == v.LatestMessageID {
+			meta.readUpTo = ""
+			meta.readUpToTS = time.Time{}
+		}
 	}
 	switch v.Status {
 	case gmproto.ConversationStatus_SPAM_FOLDER, gmproto.ConversationStatus_BLOCKED_FOLDER:
@@ -329,27 +341,100 @@ func (gc *GMClient) syncConversation(ctx context.Context, v *gmproto.Conversatio
 			return
 		}
 	}
-	go gc.syncConversationBackground(log.WithContext(ctx), v, meta)
+	fromChatList := source == "sync"
+	allowBackfill := fromChatList || time.Since(time.UnixMicro(v.LastMessageTimestamp)) > 5*time.Minute
+	var gen uint64
+	if allowBackfill {
+		gc.conversationMetaLock.Lock()
+		gen = meta.resyncGen.Add(1)
+		if v.LastMessageTimestamp >= meta.newestConvTS {
+			meta.newestConvTS = v.LastMessageTimestamp
+			meta.newestGen.Store(gen)
+		}
+		gc.conversationMetaLock.Unlock()
+	}
+	predatesLogin := source == "event" && time.UnixMicro(v.LastMessageTimestamp).Before(gc.Meta.LoggedInAt.Time)
+	if fromChatList {
+		gc.syncConversationBackground(log.WithContext(ctx), v, meta, allowBackfill, predatesLogin, gen)
+	} else {
+		go gc.syncConversationBackground(log.WithContext(ctx), v, meta, allowBackfill, predatesLogin, gen)
+	}
 }
 
 func (gc *GMClient) makeReadReceipt(v *gmproto.Conversation, meta *conversationMeta) *simplevent.Receipt {
 	return &simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
-			Type:      bridgev2.RemoteEventReadReceipt,
-			PortalKey: gc.portalKeyForConv(v),
-			Sender:    bridgev2.EventSender{IsFromMe: true},
+			Type:           bridgev2.RemoteEventReadReceipt,
+			PortalKey:      gc.portalKeyForConv(v),
+			Sender:         bridgev2.EventSender{IsFromMe: true},
+			PostHandleFunc: clearMarkedUnread,
 		},
 		LastTarget: gc.MakeMessageID(meta.readUpTo),
 		ReadUpTo:   meta.readUpToTS,
 	}
 }
 
+type GMMarkUnread struct {
+	simplevent.MarkUnread
+	g         *GMClient
+	Timestamp int64
+}
+
+var (
+	_ bridgev2.RemotePreHandlerWithResult = (*GMMarkUnread)(nil)
+	_ bridgev2.RemotePostHandler          = (*GMMarkUnread)(nil)
+)
+
+func (evt *GMMarkUnread) PreHandleWithResult(ctx context.Context, portal *bridgev2.Portal) *bridgev2.EventHandlingResult {
+	if portal.Metadata.(*PortalMetadata).MarkedUnreadTS == evt.Timestamp {
+		return &bridgev2.EventHandlingResultIgnored
+	}
+	return nil
+}
+
+func (evt *GMMarkUnread) PostHandleWithResult(ctx context.Context, portal *bridgev2.Portal, res bridgev2.EventHandlingResult) bridgev2.EventHandlingResult {
+	if res.Success {
+		portal.Metadata.(*PortalMetadata).MarkedUnreadTS = evt.Timestamp
+		if err := portal.Save(ctx); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to save portal after bridging mark unread")
+		}
+	}
+	return res
+}
+
+func clearMarkedUnread(ctx context.Context, portal *bridgev2.Portal) {
+	meta := portal.Metadata.(*PortalMetadata)
+	if meta.MarkedUnreadTS == 0 {
+		return
+	}
+	meta.MarkedUnreadTS = 0
+	if err := portal.Save(ctx); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to save portal after clearing mark unread")
+	}
+}
+
+func (gc *GMClient) queueMarkUnread(v *gmproto.Conversation) {
+	ts := markedUnreadTS(v)
+	if ts == 0 {
+		return
+	}
+	gc.Main.br.QueueRemoteEvent(gc.UserLogin, &GMMarkUnread{
+		MarkUnread: simplevent.MarkUnread{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventMarkUnread,
+				PortalKey: gc.portalKeyForConv(v),
+				Sender:    bridgev2.EventSender{IsFromMe: true},
+			},
+			Unread: true,
+		},
+		g:         gc,
+		Timestamp: ts,
+	})
+}
+
 func (gc *GMClient) syncReadState(ctx context.Context, convs []*gmproto.Conversation) {
 	markedRead := 0
 	for _, conv := range convs {
-		if conv.Unread {
-			continue
-		}
 		switch conv.Status {
 		case gmproto.ConversationStatus_SPAM_FOLDER, gmproto.ConversationStatus_DELETED, gmproto.ConversationStatus_TRASH_FOLDER:
 			continue
@@ -357,9 +442,14 @@ func (gc *GMClient) syncReadState(ctx context.Context, convs []*gmproto.Conversa
 		if cached, ok := gc.chatInfoCache.Get(conv.ConversationID); ok && cached.LastMessageTimestamp > conv.LastMessageTimestamp {
 			continue
 		}
+		if conv.Unread {
+			gc.syncConversationMeta(conv)
+			gc.queueMarkUnread(conv)
+			continue
+		}
 		gc.conversationMetaLock.Lock()
 		existing, ok := gc.conversationMeta[conv.ConversationID]
-		wasUnread := ok && existing.unread
+		wasUnread := !ok || existing.unread
 		gc.conversationMetaLock.Unlock()
 		if !wasUnread {
 			continue
@@ -373,12 +463,75 @@ func (gc *GMClient) syncReadState(ctx context.Context, convs []*gmproto.Conversa
 	}
 }
 
-func (gc *GMClient) syncConversationBackground(ctx context.Context, v *gmproto.Conversation, meta *conversationMeta) {
+const maxQueuedMessagesPerConversation = 256
+
+// trackQueuedMessage records a message the phone pushed that is on its way to the portal through
+// messageQueue. The record is reset whenever pushed data may have been missed (pushStreamGen), so
+// two recorded messages mean every message between them was pushed too.
+func (gc *GMClient) trackQueuedMessage(convID, msgID string, ts int64) {
+	gen := gc.pushStreamGen.Load()
+	if convID == "" || msgID == "" || ts < gc.pushStreamStart.Load() {
+		// Messages from before the gap may be re-pushed for status changes or reactions, which
+		// doesn't mean the messages after them were pushed.
+		return
+	}
+	gc.conversationMetaLock.Lock()
+	defer gc.conversationMetaLock.Unlock()
+	meta, ok := gc.conversationMeta[convID]
+	if !ok {
+		return
+	}
+	if meta.queuedMessageGen != gen {
+		meta.queuedMessages = meta.queuedMessages[:0]
+		meta.queuedMessageNext = 0
+		meta.queuedMessageGen = gen
+	}
+	if slices.Contains(meta.queuedMessages, msgID) {
+		return
+	}
+	if len(meta.queuedMessages) < maxQueuedMessagesPerConversation {
+		meta.queuedMessages = append(meta.queuedMessages, msgID)
+	} else {
+		meta.queuedMessages[meta.queuedMessageNext] = msgID
+		meta.queuedMessageNext = (meta.queuedMessageNext + 1) % maxQueuedMessagesPerConversation
+	}
+}
+
+func (gc *GMClient) resetPushStream() {
+	gc.pushStreamStart.Store(time.Now().UnixMicro())
+	gc.pushStreamGen.Add(1)
+}
+
+// wereMessagesQueued checks that all the given messages were pushed since pushed data was last
+// interrupted.
+func (gc *GMClient) wereMessagesQueued(convID string, msgIDs ...string) bool {
+	if convID == "" {
+		return false
+	}
+	gen := gc.pushStreamGen.Load()
+	gc.conversationMetaLock.Lock()
+	defer gc.conversationMetaLock.Unlock()
+	meta, ok := gc.conversationMeta[convID]
+	if !ok || meta.queuedMessageGen != gen {
+		return false
+	}
+	for _, msgID := range msgIDs {
+		if msgID == "" || !slices.Contains(meta.queuedMessages, msgID) {
+			return false
+		}
+	}
+	return true
+}
+
+func (gc *GMClient) syncConversationBackground(ctx context.Context, v *gmproto.Conversation, meta *conversationMeta, allowBackfill, predatesLogin bool, gen uint64) {
 	log := zerolog.Ctx(ctx)
 	evt := &GMChatResync{
 		g:             gc,
 		Conv:          v,
-		AllowBackfill: time.Since(time.UnixMicro(v.LastMessageTimestamp)) > 5*time.Minute,
+		AllowBackfill: allowBackfill,
+		predatesLogin: predatesLogin,
+		meta:          meta,
+		gen:           gen,
 	}
 	gc.Main.br.QueueRemoteEvent(gc.UserLogin, evt)
 	switch v.Status {
@@ -386,8 +539,9 @@ func (gc *GMClient) syncConversationBackground(ctx context.Context, v *gmproto.C
 		// Don't send read/backfill events if the chat is being deleted
 		return
 	}
+	gc.queueMarkUnread(v)
 	var markReadEvt *simplevent.Receipt
-	if !v.Unread {
+	if !v.Unread && v.LastMessageTimestamp != 0 {
 		markReadEvt = gc.makeReadReceipt(v, meta)
 	}
 	if !evt.AllowBackfill {
@@ -396,6 +550,8 @@ func (gc *GMClient) syncConversationBackground(ctx context.Context, v *gmproto.C
 			Conv:          v,
 			AllowBackfill: true,
 			OnlyBackfill:  true,
+			meta:          meta,
+			gen:           gen,
 		}
 		backfillCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		cancelPrev := meta.cancelPendingBackfill.Swap(&cancel)
@@ -590,6 +746,10 @@ type GMChatResync struct {
 
 	AllowBackfill bool
 	OnlyBackfill  bool
+	predatesLogin bool
+
+	meta *conversationMeta
+	gen  uint64
 }
 
 var (
@@ -615,7 +775,7 @@ func (evt *GMChatResync) ShouldCreatePortal() bool {
 	if evt.OnlyBackfill {
 		return false
 	}
-	if evt.Conv.Participants == nil {
+	if evt.Conv.Participants == nil || evt.Conv.LastMessageTimestamp == 0 {
 		return false
 	}
 	switch evt.Conv.GetStatus() {
@@ -653,17 +813,36 @@ func (evt *GMChatResync) GetChatInfo(ctx context.Context, portal *bridgev2.Porta
 	if evt.OnlyBackfill {
 		return nil, nil
 	}
-	return evt.g.wrapChatInfo(ctx, evt.Conv)
+	info, err := evt.g.wrapChatInfo(ctx, evt.Conv)
+	if err == nil && evt.predatesLogin {
+		info.UserLocal.DoneOnCreate = true
+	}
+	return info, err
 }
 
 func (evt *GMChatResync) CheckNeedsBackfill(ctx context.Context, latestMessage *database.Message) (bool, error) {
 	if !evt.AllowBackfill {
+		return false, nil
+	} else if evt.meta != nil && evt.gen != 0 && evt.meta.newestGen.Load() != evt.gen {
+		zerolog.Ctx(ctx).Debug().
+			Str("conv_latest_message_id", evt.Conv.LatestMessageID).
+			Msg("Not backfilling chat as a newer conversation update was received")
 		return false, nil
 	}
 	needsBackfill := evt.Conv.LastMessageTimestamp != 0 && (latestMessage == nil ||
 		(time.UnixMicro(evt.Conv.LastMessageTimestamp).After(latestMessage.Timestamp) &&
 			evt.g.MakeMessageID(evt.Conv.LatestMessageID) != latestMessage.ID))
 	if !needsBackfill {
+		return false, nil
+	} else if evt.OnlyBackfill && evt.meta != nil && latestMessage != nil && evt.g.latestMessagesWereQueued(evt.Conv, latestMessage) {
+		// Both the newest bridged message and the chat's latest message were pushed without a gap
+		// in between, so everything after the bridged one is already queued behind other events.
+		// Fetching would block the portal until the phone answers, and the queued events bridge
+		// the same messages anyway.
+		zerolog.Ctx(ctx).Debug().
+			Str("conv_latest_message_id", evt.Conv.LatestMessageID).
+			Str("bridged_latest_message_id", string(latestMessage.ID)).
+			Msg("Not backfilling chat as the missing messages were already received and are queued")
 		return false, nil
 	}
 	logEvt := zerolog.Ctx(ctx).Debug().
@@ -675,6 +854,14 @@ func (evt *GMChatResync) CheckNeedsBackfill(ctx context.Context, latestMessage *
 	}
 	logEvt.Msg("Chat needs backfill")
 	return true, nil
+}
+
+func (gc *GMClient) latestMessagesWereQueued(conv *gmproto.Conversation, latestMessage *database.Message) bool {
+	bridgedLatestID, err := gc.ParseMessageID(latestMessage.ID)
+	if err != nil {
+		return false
+	}
+	return gc.wereMessagesQueued(conv.ConversationID, bridgedLatestID, conv.LatestMessageID)
 }
 
 func (evt *GMChatResync) DeleteOnlyForMe() bool {
