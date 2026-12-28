@@ -34,8 +34,9 @@ import attachments
 import tolk
 
 APP_NAME = "Google Messages"
-VERSION = "1.6.1"         # the same as the GitHub release, whose tag is this with a v in front
+VERSION = "1.7"        # the same as the GitHub release, whose tag is this with a v in front
 REPO = "mcourcel/google-messages-windows"
+NEW_CONTACT_URL = "https://contacts.google.com/new"
 WEB_PAGE = f"https://github.com/{REPO}"
 DOWNLOAD_URL = f"{WEB_PAGE}/releases/latest/download/GoogleMessages-windows.zip"
 FROZEN = getattr(sys, "frozen", False)
@@ -324,6 +325,12 @@ def conversation_details(c, folder):
         status.append("you cannot reply")
     lines.append("Status: " + ", ".join(status))
     return "\n".join(lines)
+
+
+def people_to_add(c):
+    """The people in a conversation who have a phone number but are not in the phone's contacts."""
+    people = c.get("participants") or []
+    return [p for p in people if p.get("in_contacts") is False and any(ch.isdigit() for ch in p.get("number") or "")]
 
 
 def version_key(text):
@@ -915,6 +922,7 @@ class MainFrame(wx.Frame):
         bar.Append(m, "&File")
         m = wx.Menu()
         self.add(m, "&Details\tCtrl+I", lambda: self.conv_action("details"))
+        self.add(m, "Add to &contacts...", self.add_to_contacts)
         self.archive_item = self.add(m, "&Archive\tCtrl+E", lambda: self.conv_action("archive-toggle"))
         self.add(m, "Move to &trash (Delete key in the list)", lambda: self.conv_action("trash"))
         self.add(m, "Report &spam and block", lambda: self.conv_action("spam"))
@@ -1402,9 +1410,11 @@ class MainFrame(wx.Frame):
         if self.selected_conv() is None:
             return
         archive = "Move to inbox" if self.folder == "archive" else "Archive"
+        add = [("Add to contacts...", self.add_to_contacts)] if people_to_add(self.selected_conv()) else []
         self.popup([
             ("Open", self.open_selected),
             ("Details", lambda: self.conv_action("details")),
+            *add,
             (archive, lambda: self.conv_action("archive-toggle")),
             ("Move to trash", lambda: self.conv_action("trash")),
             ("Report spam and block", lambda: self.conv_action("spam")),
@@ -1425,10 +1435,48 @@ class MainFrame(wx.Frame):
             items += [("Open attachment", self.open_attachment), ("Save attachment...", self.save_attachment)]
         self.popup(items)
 
-    def conv_action(self, action):
-        c = self.selected_conv() if self.FindFocus() is self.conv_list or self.cur is None else self.cur
+    def acting_on(self):
+        """The conversation a command is about: the one in the list when you are there, else the open one."""
+        if self.FindFocus() is self.conv_list or self.cur is None:
+            return self.selected_conv()
+        # the list has the phone's latest word on it, such as whether someone is a contact by now
+        return next((x for x in self.convs if x["id"] == self.cur["id"]), self.cur)
+
+    def add_to_contacts(self):
+        """The phone has no command for adding contacts, so this opens Google Contacts in the browser."""
+        c = self.acting_on()
         if c is None:
-            c = self.selected_conv()
+            wx.Bell()
+            return
+        people = people_to_add(c)
+        if not people:
+            some = any(p.get("in_contacts") is False for p in c.get("participants") or [])
+            wx.MessageBox("There is no phone number to add for this sender." if some else
+                          "Everyone in this conversation is already in your contacts.",
+                          "Add to contacts", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        person = people[0]
+        if len(people) > 1:
+            labels = [p["number"] if (p.get("name") or p["number"]) == p["number"] else f"{p['name']}, {p['number']}"
+                      for p in people]
+            with wx.SingleChoiceDialog(self, "Add who to your contacts?", "Add to contacts", labels) as d:
+                if d.ShowModal() != wx.ID_OK:
+                    return
+                person = people[d.GetSelection()]
+        number = person["number"]
+        if wx.MessageBox(f"Add {number} to your contacts?\n\nThis copies the number and opens Google Contacts in your "
+                         "web browser. Type the name, then save. If the Phone box is empty, paste the number there "
+                         "with Control+V.\n\nUse the same Google account as your phone's contacts.",
+                         "Add to contacts", wx.OK | wx.CANCEL | wx.ICON_QUESTION, self) != wx.OK:
+            return
+        if wx.TheClipboard.Open():
+            wx.TheClipboard.SetData(wx.TextDataObject(number))
+            wx.TheClipboard.Flush()
+            wx.TheClipboard.Close()
+        webbrowser.open(NEW_CONTACT_URL + "?" + urllib.parse.urlencode({"phone": number}))
+
+    def conv_action(self, action):
+        c = self.acting_on()
         if c is None:
             wx.Bell()
             return

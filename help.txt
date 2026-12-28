@@ -54,6 +54,10 @@ QR code: a code is shown in the pairing window for the phone's camera to scan, f
 
 This computer is paired separately from your BTSpeaks; each keeps its own pairing. Unpair phone, on the Phone menu, removes this computer's pairing.
 
+Adding someone to your contacts
+
+When a message comes from a number that isn't in your contacts, choose Add to contacts from the Conversation menu, or from the Applications key menu in the conversation list. In a group, you choose who to add. The app copies the phone number and opens Google Contacts in your web browser, on the page for a new contact. Type the name, paste the number into the Phone box with Control+V if it isn't already there, and save. Use the same Google account as your phone's contacts. The contact then syncs to your phone, and the name shows up here once the phone has it; F5 refreshes the list. Control+I shows who in a conversation isn't in your contacts.
+
 Updates
 
 Check for updates, on the Help menu, asks GitHub whether there is a newer version. If there is, it tells you what's new, and Download gets it with your web browser. The program never checks by itself. About Google Messages, also on the Help menu, says which version you have.
