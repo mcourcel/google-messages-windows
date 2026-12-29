@@ -62,7 +62,9 @@ When a message comes from a number that isn't in your contacts, choose Add to co
 
 Updates
 
-Check for updates, on the Help menu, asks GitHub whether there is a newer version. If there is, it tells you what's new, and Download gets it with your web browser. The program never checks by itself. About Google Messages, also on the Help menu, says which version you have.
+When Google Messages starts, it asks GitHub whether there is a newer version, and says nothing unless there is one. Then a box tells you what's new. Update now downloads it, installs it and starts Google Messages again; your pairing, settings and sounds are kept, and you can keep going while it downloads. Skip this version doesn't offer that one again at the start. Not now, or Escape, asks again next time. If the window is hidden, or you are writing a reply, it waits until you are back or finished.
+
+On the Help menu, Check for updates looks right away, and Check for updates when Google Messages starts can be turned off. About Google Messages, also there, says which version you have.
 
 Problems
 

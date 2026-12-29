@@ -14,6 +14,9 @@ subprocess.run([
     sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed", "--onedir",
     "--name", "GoogleMessages",
     "--add-binary", "Tolk.dll;.", "--add-binary", "SAAPI64.dll;.", "--add-binary", "nvdaControllerClient64.dll;.",
+    # extras that requests would use if it had them, but doesn't need
+    *[f"--exclude-module={name}" for name in ("cryptography", "OpenSSL", "chardet", "brotli", "setuptools",
+                                               "win32api", "curses", "readline")],
     "GoogleMessages.pyw",
 ], cwd=here, check=True)
 for name in ("gmessages-daemon.exe", "help.txt", "Tolk-LICENSE.txt", "LICENSE", "README.md"):

@@ -19,9 +19,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-import urllib.error
 import urllib.parse
-import urllib.request
 import webbrowser
 import winreg
 import winsound
@@ -32,13 +30,20 @@ import wx.adv
 
 import attachments
 import tolk
+import updater
 
 APP_NAME = "Google Messages"
-VERSION = "1.7.1"        # the same as the GitHub release, whose tag is this with a v in front
+VERSION = "1.8"        # the same as the GitHub release, whose tag is this with a v in front
 REPO = "mcourcel/google-messages-windows"
 NEW_CONTACT_URL = "https://contacts.google.com/new"
-WEB_PAGE = f"https://github.com/{REPO}"
-DOWNLOAD_URL = f"{WEB_PAGE}/releases/latest/download/GoogleMessages-windows.zip"
+RELEASE_ZIP = "GoogleMessages-windows.zip"
+ABOUT_TEXT = """Reads and sends the text messages on your Android phone, in a plain window made for screen readers.
+
+By Martin Courcelles.
+
+Free software under the GNU Affero General Public License, version 3; see the LICENSE file beside the program. The connection to the phone uses libgm from mautrix-gmessages, and speech uses Tolk.
+
+This is not a Google product."""
 FROZEN = getattr(sys, "frozen", False)
 # when built with PyInstaller, the engine, sounds and help sit beside GoogleMessages.exe
 HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
@@ -331,31 +336,6 @@ def people_to_add(c):
     """The people in a conversation who have a phone number but are not in the phone's contacts."""
     people = c.get("participants") or []
     return [p for p in people if p.get("in_contacts") is False and any(ch.isdigit() for ch in p.get("number") or "")]
-
-
-def version_key(text):
-    """1.10 is newer than 1.9, and 1.6.0 is the same as 1.6."""
-    parts = [int(p) if p.isdigit() else 0 for p in text.strip().lstrip("vV").split(".")]
-    while parts and parts[-1] == 0:
-        parts.pop()
-    return parts
-
-
-def latest_release():
-    """(version, what's new) of the newest release on GitHub."""
-    request = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
-                                     headers={"User-Agent": "GoogleMessages-windows",
-                                              "Accept": "application/vnd.github+json"})
-    try:
-        with urllib.request.urlopen(request, timeout=20) as r:
-            release = json.load(r)
-        version = release["tag_name"].lstrip("vV")
-    except urllib.error.HTTPError as e:
-        raise ApiError("GitHub is busy. Try again in an hour." if e.code in (403, 429)
-                       else f"GitHub answered with error {e.code}.") from None
-    except (OSError, ValueError, KeyError, http.client.HTTPException):
-        raise ApiError("Could not reach GitHub. Check your internet connection.") from None
-    return version, (release.get("body") or "").replace("**", "").replace("\r", "").strip()
 
 
 def emoji_name(text):
@@ -820,7 +800,6 @@ class MainFrame(wx.Frame):
         self.msg_count = PAGE
         self.marked = None
         self.changed = set()
-        self.checking = False    # for updates
         self.sending = False     # one send at a time, so nothing goes out twice
         self.quiet_until = 0.0   # no list refreshes before this, so they don't cut off an announcement
         self.refresh_timer = wx.Timer(self)
@@ -865,6 +844,9 @@ class MainFrame(wx.Frame):
         row.Add(right, 3, wx.EXPAND)
         panel.SetSizer(row)
         self.CreateStatusBar()
+        self.updates = updater.Updates(
+            self, APP_NAME, VERSION, REPO, RELEASE_ZIP, ABOUT_TEXT, say, app_settings.get, self.put_setting,
+            str(DATA_DIR), quit=self.quit, occupied=self.writing)
         self.build_menu()
 
         self.Bind(wx.EVT_CHAR_HOOK, self.on_key)
@@ -943,9 +925,12 @@ class MainFrame(wx.Frame):
         bar.Append(m, "&Tools")
         m = wx.Menu()
         self.add(m, "&Help\tF1", self.help)
-        self.add(m, "Check for &updates...", self.check_for_updates)
+        self.add(m, "Check for &updates...", self.updates.check)
+        item = m.AppendCheckItem(wx.ID_ANY, "Check for updates when Google Messages &starts")
+        item.Check(self.updates.at_start())
+        self.Bind(wx.EVT_MENU, lambda e: self.updates.toggle_at_start(), item)
         m.AppendSeparator()
-        self.add(m, "&About Google Messages", self.about)
+        self.add(m, "&About Google Messages", self.updates.about)
         bar.Append(m, "&Help")
         self.SetMenuBar(bar)
 
@@ -1761,49 +1746,13 @@ class MainFrame(wx.Frame):
 
     # ---- window and tray
 
-    def about(self):
-        text = (f"Google Messages for Windows\nVersion {VERSION}\n\n"
-                "Reads and sends the text messages on your Android phone, in a plain window made for screen readers.\n\n"
-                "By Martin Courcelles.\n"
-                f"Web page: {WEB_PAGE}\n\n"
-                "Free software under the GNU Affero General Public License, version 3; see the LICENSE file beside "
-                "the program. The connection to the phone uses libgm from mautrix-gmessages, and speech uses Tolk.\n\n"
-                "This is not a Google product.")
-        with ButtonDialog(self, "About Google Messages", text,
-                          ("Check for &updates", self.check_for_updates),
-                          ("&Web page", lambda: webbrowser.open(WEB_PAGE))) as d:
-            d.ShowModal()
+    def put_setting(self, key, value):
+        app_settings[key] = value
+        save_app_settings(app_settings)
 
-    def check_for_updates(self):
-        if self.checking:
-            return
-        self.checking = True
-        say("Checking for updates")
-
-        def parent():
-            return wx.GetActiveWindow() or self
-
-        def done(found):
-            self.checking = False
-            version, news = found
-            if version_key(version) <= version_key(VERSION):
-                wx.MessageBox(f"You have the newest version, {VERSION}." if version_key(version) == version_key(VERSION)
-                              else f"You have version {VERSION}, which is newer than the one on GitHub, {version}.",
-                              "Check for updates", wx.OK | wx.ICON_INFORMATION, parent())
-                return
-            text = (f"Version {version} is available. You have {VERSION}.\n\n"
-                    "To update: press Download, which opens in your web browser. When it has downloaded, exit this "
-                    f"program with Control+Q, then unzip over the old version in {HERE.parent}. "
-                    "Your pairing and settings are kept.\n\n"
-                    f"What's new:\n\n{news}")
-            with ButtonDialog(parent(), "Update available", text,
-                              ("&Download", lambda: webbrowser.open(DOWNLOAD_URL))) as d:
-                d.ShowModal()
-
-        def failed(err):
-            self.checking = False
-            wx.MessageBox("Could not check for updates. " + err, "Check for updates", wx.OK | wx.ICON_ERROR, parent())
-        self.bg(latest_release, done, failed)
+    def writing(self):
+        """A reply is half written, or on its way."""
+        return bool(self.sending or self.reply.GetValue().strip() or self.attach.paths)
 
     def hide_to_tray(self):
         announcer.window_changed()
@@ -1840,6 +1789,8 @@ class MainFrame(wx.Frame):
 
 
 def main():
+    if updater.finish_update(APP_NAME):
+        return
     start_hidden = "--tray" in sys.argv
     app = wx.App()
 
@@ -1867,6 +1818,7 @@ def main():
     frame = MainFrame(daemon, start_hidden)
     if start_hidden:
         say("Google Messages started.")
+    frame.updates.started()
     app.MainLoop()
     tolk.unload()
 

@@ -44,6 +44,10 @@ The first time, choose Pair with your phone from the Phone menu. Signing in with
 
 In Settings (Tools menu), use Browse new sound and Browse sent sound to pick any WAV files. Or put your own `receive.wav` and `send.wav` in a `sounds` folder beside `GoogleMessages.exe`; those are the defaults. Without either, the app plays the standard Windows beep.
 
+## Updates
+
+Google Messages looks for a newer version on GitHub when it starts, and says nothing unless there is one. Then Update now downloads it, installs it and starts the program again, keeping your pairing, settings and sounds. You can turn the check off, or check at any time, from the Help menu. Versions before 1.8 have to be updated by hand once.
+
 ## How it works
 
 - `gmessages-daemon.exe` is a small Go program, with its source in `daemon/`. It uses the libgm library from [mautrix-gmessages](https://github.com/mautrix/gmessages) to stay connected to your phone. It serves a local API on 127.0.0.1:8767, protected by a random token that it writes to `%LOCALAPPDATA%\GoogleMessages` each time it starts.
@@ -54,7 +58,7 @@ This is not an official Google product. When Google changes its protocol, the en
 
 ## Building
 
-Requirements: Python 3.13 with wxPython and PyInstaller, and Go 1.26 or later.
+Requirements: Python 3.13 with wxPython, requests and PyInstaller, and Go 1.26 or later.
 
 ```
 cd daemon
