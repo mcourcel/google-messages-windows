@@ -6,7 +6,7 @@ The window
 
 The window has three parts. Use Tab to move between them, or Alt with the underlined letter.
 Conversations, Alt+C: your conversations, newest first, pinned ones at the top. Press Enter to open one.
-Messages, Alt+M: the open conversation, oldest at the top and newest at the bottom. The list starts on the newest message. Press Enter on a message to read all of it in a text box, which is handy for long messages. At the top of the list, "Load older messages" fetches 30 more.
+Messages, Alt+M: the open conversation, oldest at the top and newest at the bottom. The list starts on the newest message. Press Enter on a message to read all of it in a text box, which is handy for long messages. If the message has a web link, Enter opens the link in your browser instead, and asks which one if there are several; to read such a message in a text box, press the Applications key and choose Read whole message. At the top of the list, "Load older messages" fetches 30 more.
 Reply, Alt+R: type your message. Enter sends it. Shift+Enter starts a new line.
 Escape in the reply box goes back to the messages, and Escape in the messages goes back to the conversations.
 
@@ -33,7 +33,7 @@ Each file goes as a message of its own. In a text message (SMS or MMS) conversat
 Receiving: the message list says when a message has a picture, video, audio message, contact card or other file.
 Shift+Enter on the message: open the attachment in its usual program.
 Control+S: save the attachment. If the message has more than one, choose which, or all of them.
-Both are also in the message's Applications key menu, and in the window that Enter opens.
+Both are also in the message's Applications key menu, and in the window that Enter opens. If the message also has a web link, Enter opens the link, so use Shift+Enter or the menu for the attachment.
 Only ordinary pictures, videos, sounds, contact cards and documents can be opened directly. Anything else, such as a program or a zip file, can only be saved, because it could be harmful. Be careful with files from people you don't know.
 
 New messages

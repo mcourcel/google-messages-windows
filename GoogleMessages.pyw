@@ -29,11 +29,12 @@ import wx
 import wx.adv
 
 import attachments
+import links
 import tolk
 import updater
 
 APP_NAME = "Google Messages"
-VERSION = "1.8"        # the same as the GitHub release, whose tag is this with a v in front
+VERSION = "1.9"        # the same as the GitHub release, whose tag is this with a v in front
 REPO = "mcourcel/google-messages-windows"
 NEW_CONTACT_URL = "https://contacts.google.com/new"
 RELEASE_ZIP = "GoogleMessages-windows.zip"
@@ -1171,8 +1172,34 @@ class MainFrame(wx.Frame):
             return
         if self.msg_keys[i] == "__older":
             self.load_older()
+        elif links.find((self.selected_message() or {}).get("text")):
+            self.open_link()
+        else:
+            self.read_message()
+
+    def open_link(self):
+        """Open the message's link in the browser, asking which one when it has several."""
+        found = links.find((self.selected_message() or {}).get("text"))
+        if not found:
             return
-        m = next(x for x in self.msgs if x["id"] == self.msg_keys[i])
+        link = found[0]
+        if len(found) > 1:
+            with wx.SingleChoiceDialog(self, "Open which link?", APP_NAME, found) as d:
+                if d.ShowModal() != wx.ID_OK:
+                    return
+                link = found[d.GetSelection()]
+        say("Opening " + links.site(link))
+        try:
+            opened = webbrowser.open(link)
+        except (OSError, webbrowser.Error):
+            opened = False
+        if not opened:
+            self.error("Could not open the link in your browser.")
+
+    def read_message(self):
+        m = self.selected_message()
+        if m is None:
+            return
         text = f"From {m['sender']}, {when(m.get('timestamp'))}\n\n" + (m.get("text") or "(no text)")
         files = m.get("attachments") or []
         if not files:
@@ -1415,7 +1442,9 @@ class MainFrame(wx.Frame):
                 wx.TheClipboard.SetData(wx.TextDataObject(m.get("text") or ""))
                 wx.TheClipboard.Close()
                 say("Copied")
-        items = [("Read whole message", self.activate_message), ("Copy text", copy)]
+        items = [("Read whole message", self.read_message), ("Copy text", copy)]
+        if links.find(m.get("text")):
+            items.insert(0, ("Open link", self.open_link))
         if m.get("attachments"):
             items += [("Open attachment", self.open_attachment), ("Save attachment...", self.save_attachment)]
         self.popup(items)

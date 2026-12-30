@@ -21,7 +21,7 @@ The first time, choose Pair with your phone from the Phone menu. Signing in with
 | Key | Action |
 | --- | --- |
 | Tab, or Alt+C, Alt+M, Alt+R | Move between conversations, messages and the reply box |
-| Enter | Open a conversation, read a whole message, or send the reply |
+| Enter | Open a conversation, open the web link in a message, read a whole message that has no link, or send the reply |
 | Shift+Enter | New line in the reply box |
 | Escape | Step back from reply to messages to conversations |
 | Ctrl+N | New message |
