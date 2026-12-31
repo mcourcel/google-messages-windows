@@ -46,6 +46,10 @@ Closing the window hides it to the notification area so announcements keep comin
 
 Your phone normally stops alerting you while this app is running, because Google Messages thinks you are reading your messages on the computer. To keep the phone alerting too, turn on "Let my phone keep alerting while this app is running" in Settings (Alt+H). The app then checks that your phone is reachable only every few hours instead of every minute, so if your phone goes offline it takes longer to tell you.
 
+Phone battery
+
+When your phone's battery gets low, the app says so, and says so again when it is OK. If you are in another program, a Windows notification appears too. While the battery is low, the window title, the status bar and Connection status, on the Phone menu, say so. The phone decides what counts as low, and doesn't tell the app the percentage. To turn off the spoken alerts and the notification, clear "Tell me when my phone's battery is low" in Settings (Alt+L).
+
 Pairing
 
 The first time, choose Pair with your phone from the Phone menu. There are two ways:

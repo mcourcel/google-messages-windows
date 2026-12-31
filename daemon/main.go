@@ -109,6 +109,7 @@ var (
 	cli             *libgm.Client
 	listenOK        bool
 	phoneResponding = true
+	batteryLow      bool // the phone's battery, as it last told us
 	lastError       string
 	sims            []*gmproto.SIMCard
 	settings        = Settings{Announce: true, SpeakText: true, PlaySound: true}
@@ -212,6 +213,8 @@ type apiEvent struct {
 	// Data is the conversation as it is now, when the phone sent it along. It saves the app from
 	// fetching the whole list, which takes the phone about ten seconds for a hundred conversations.
 	Data *apiConversation `json:"data,omitempty"`
+	// BatteryLow goes with kind "battery", sent when the phone's battery gets low or recovers.
+	BatteryLow bool `json:"battery_low,omitempty"`
 }
 
 var (
@@ -351,6 +354,7 @@ func forgetSession() {
 	c := cli
 	cli = nil
 	listenOK = false
+	batteryLow = false
 	sims = nil
 	convCache = map[string]*gmproto.Conversation{}
 	mu.Unlock()
@@ -430,6 +434,8 @@ func handleEvent(c *libgm.Client, raw any) {
 		mu.Lock()
 		phoneResponding = true
 		mu.Unlock()
+	case *gmproto.UserAlertEvent:
+		handleBattery(evt.GetAlertType())
 	case *gmproto.RevokePairData, *events.GaiaLoggedOut:
 		log.Info().Msg("phone unpaired this device")
 		go sessionGone("Google Messages was unpaired from your phone.")
@@ -456,6 +462,23 @@ func handleEvent(c *libgm.Client, raw any) {
 		}
 	case *libgm.WrappedMessage:
 		handleIncoming(c, evt)
+	}
+}
+
+// handleBattery passes on the phone's battery alerts.  The phone only says low or recovered, not how
+// full the battery is, and may repeat itself, so only a change is passed on.
+func handleBattery(alert gmproto.AlertType) {
+	if alert != gmproto.AlertType_MOBILE_BATTERY_LOW && alert != gmproto.AlertType_MOBILE_BATTERY_RESTORED {
+		return
+	}
+	low := alert == gmproto.AlertType_MOBILE_BATTERY_LOW
+	log.Info().Bool("low", low).Msg("phone battery alert")
+	mu.Lock()
+	changed := batteryLow != low
+	batteryLow = low
+	mu.Unlock()
+	if changed {
+		pushEvent(apiEvent{Kind: "battery", BatteryLow: low})
 	}
 }
 
@@ -1396,6 +1419,7 @@ func apiHandler() http.Handler {
 			"paired":           cli != nil,
 			"connected":        cli != nil && listenOK && cli.IsConnected(),
 			"phone_responding": phoneResponding,
+			"battery_low":      batteryLow,
 			"last_error":       lastError,
 			"pairing":          p,
 			"sims":             simList,

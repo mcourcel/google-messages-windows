@@ -34,7 +34,7 @@ import tolk
 import updater
 
 APP_NAME = "Google Messages"
-VERSION = "1.9"        # the same as the GitHub release, whose tag is this with a v in front
+VERSION = "1.10"       # the same as the GitHub release, whose tag is this with a v in front
 REPO = "mcourcel/google-messages-windows"
 NEW_CONTACT_URL = "https://contacts.google.com/new"
 RELEASE_ZIP = "GoogleMessages-windows.zip"
@@ -69,7 +69,7 @@ TRANSFER_TIMEOUT = 660   # seconds, for sending and fetching files; the engine g
 
 # receive_sound / send_sound: a .wav chosen in Settings; empty means sounds\receive.wav or sounds\send.wav
 APP_SETTINGS_DEFAULTS = {"date_after": False, "keep_in_tray": True, "receive_sound": "", "send_sound": "",
-                         "save_folder": ""}
+                         "save_folder": "", "battery_alerts": True}
 
 
 def load_app_settings():
@@ -502,6 +502,7 @@ class SettingsDialog(wx.Dialog):
         self.speak_text = wx.CheckBox(self, label="&Read the message text in announcements")
         self.play_sound = wx.CheckBox(self, label="&Play a sound for new messages")
         self.phone_alerts = wx.CheckBox(self, label="Let my p&hone keep alerting while this app is running")
+        self.battery_alerts = wx.CheckBox(self, label="Tell me when my phone's battery is &low")
         self.date_after = wx.CheckBox(self, label="Put the &date and time after the message")
         self.keep_in_tray = wx.CheckBox(self, label="&Keep running in the notification area when the window is closed")
         self.autostart = wx.CheckBox(self, label="&Start with Windows")
@@ -509,11 +510,12 @@ class SettingsDialog(wx.Dialog):
         self.speak_text.SetValue(daemon_settings.get("speak_text", True))
         self.play_sound.SetValue(daemon_settings.get("play_sound", True))
         self.phone_alerts.SetValue(daemon_settings.get("phone_alerts", False))
+        self.battery_alerts.SetValue(app_settings["battery_alerts"])
         self.date_after.SetValue(app_settings["date_after"])
         self.keep_in_tray.SetValue(app_settings["keep_in_tray"])
         self.autostart.SetValue(start_with_windows())
-        for cb in (self.announce, self.speak_text, self.play_sound, self.phone_alerts, self.date_after,
-                   self.keep_in_tray, self.autostart):
+        for cb in (self.announce, self.speak_text, self.play_sound, self.phone_alerts, self.battery_alerts,
+                   self.date_after, self.keep_in_tray, self.autostart):
             s.Add(cb, 0, wx.ALL, 6)
         self.sounds = {}  # name -> chosen path, "" for the default
         self.add_sound_row(s, "receive", "New message sound",
@@ -813,6 +815,8 @@ class MainFrame(wx.Frame):
         self.say_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, lambda e: self.speak_announcements(), self.say_timer)
         self.selected_changed = False
+        self.battery_low = False
+        self.status_text = ""
 
         panel = wx.Panel(self)
         left = wx.BoxSizer(wx.VERTICAL)
@@ -889,7 +893,8 @@ class MainFrame(wx.Frame):
         wx.MessageBox(text, APP_NAME, wx.OK | wx.ICON_ERROR, self)
 
     def status(self, text):
-        self.SetStatusText(text)
+        self.status_text = text
+        self.SetStatusText(f"Phone battery low. {text}".strip() if self.battery_low else text)
 
     def build_menu(self):
         bar = wx.MenuBar()
@@ -979,7 +984,10 @@ class MainFrame(wx.Frame):
         def done(st):
             if st.get("paired"):
                 self.load_conversations()
+                if st.get("battery_low"):  # since before this window was listening
+                    self.set_battery(True)
             else:
+                self.show_battery(False)
                 self.status("Not paired with a phone yet")
                 self.conv_list.Set(["Not paired yet. Choose Pair with your phone from the Phone menu."])
                 if not quiet:
@@ -1562,6 +1570,8 @@ class MainFrame(wx.Frame):
                 self.speak_announcements()
             if "paired" in ev.get("text", "") or "pair again" in ev.get("text", ""):
                 self.check_paired(True)
+        elif ev["kind"] == "battery":
+            self.set_battery(bool(ev.get("battery_low")))
         elif ev["kind"] == "update":
             conv, data = ev.get("conversation"), ev.get("data")
             self.changed.add(conv)
@@ -1575,6 +1585,22 @@ class MainFrame(wx.Frame):
                 self.catch_up_timer.StartOnce(4000)
             if not self.refresh_timer.IsRunning():
                 self.refresh_timer.StartOnce(200)
+
+    def show_battery(self, low):
+        self.battery_low = low
+        self.SetTitle(f"{APP_NAME}: your phone's battery is low" if low else APP_NAME)
+        self.status(self.status_text)
+
+    def set_battery(self, low):
+        if low == self.battery_low:
+            return
+        self.show_battery(low)
+        if not app_settings["battery_alerts"]:
+            return
+        text = "Your phone's battery is low." if low else "Your phone's battery is OK again."
+        if low and not self.IsActive():
+            self.tray.ShowBalloon(APP_NAME, text, 10000, wx.ICON_WARNING)
+        say(text, interrupt=False)
 
     def speak_announcements(self):
         texts, self.to_say = self.to_say, []
@@ -1730,6 +1756,8 @@ class MainFrame(wx.Frame):
                 lines.append("Connected." if st.get("connected") else "Not connected right now.")
                 if not st.get("phone_responding"):
                     lines.append("The phone is not responding. Check that it is on and has internet.")
+                if st.get("battery_low"):
+                    lines.append("The phone's battery is low.")
                 for s in st.get("sims") or []:
                     lines.append(f"SIM: {s.get('carrier') or 'unknown carrier'} {s.get('number') or ''}".strip())
             if st.get("last_error"):
@@ -1748,6 +1776,7 @@ class MainFrame(wx.Frame):
                        "play_sound": d.play_sound.GetValue(), "phone_alerts": d.phone_alerts.GetValue()}
                 redraw = app_settings["date_after"] != d.date_after.GetValue()
                 app_settings["date_after"] = d.date_after.GetValue()
+                app_settings["battery_alerts"] = d.battery_alerts.GetValue()
                 app_settings["keep_in_tray"] = d.keep_in_tray.GetValue()
                 for name, chosen in d.sounds.items():
                     app_settings[f"{name}_sound"] = chosen

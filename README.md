@@ -4,7 +4,7 @@
 
 A screen-reader-friendly Windows client for Google Messages. It reads and sends the SMS, MMS and RCS messages on your Android phone, the same way Google Messages for Web does, in a plain keyboard-driven window built for JAWS and NVDA.
 
-New messages are spoken through your screen reader (via Tolk), with an optional sound, even when the window is hidden in the notification area.
+New messages are spoken through your screen reader (via Tolk), with an optional sound, even when the window is hidden in the notification area. The app also tells you when your phone's battery gets low, and when it has recovered.
 
 ## Download
 
